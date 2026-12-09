@@ -39,7 +39,7 @@ flowchart LR
 
 - [x] Install Docker Engine (CLI) on WSL2 / Ubuntu
 - [x] Run Nginx manually with `docker run`
-- [ ] Run PostgreSQL in a container with a persistent volume
+- [x] Run PostgreSQL in a container with a persistent volume
 - [ ] Describe the services with Docker Compose
 - [ ] Package the Java app and run it on Tomcat
 - [ ] Connect the app to PostgreSQL

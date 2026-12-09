@@ -195,3 +195,96 @@ because removing a directory entry only needs write permission on the parent dir
 page had an old `Last-Modified` date and no `Cache-Control` header, so the browser applied heuristic
 caching and kept it. A hard refresh (Ctrl+Shift+R) fixed it. Lesson: test with `curl` first, since it
 has no cache.
+
+## Step 2: Running PostgreSQL in a container
+
+The goal of this step was to run the database tier on its own and understand where its data lives.
+
+### What I did
+
+1. Started PostgreSQL without publishing any port:
+
+   ```
+   docker run -d --name db -e POSTGRES_DB=dbapp -e POSTGRES_PASSWORD=... postgres:17-alpine
+   ```
+
+2. Connected with the `psql` client that ships in the image, created a table and inserted a few rows:
+
+   ```
+   docker exec -it db psql -U postgres -d dbapp
+   ```
+
+3. Removed the container, created a new one with the same command, and found the table was gone.
+4. Recreated the container with a named volume, inserted data again, removed and recreated the container,
+   and confirmed the data was still there:
+
+   ```
+   docker run -d --name db -v pgdata:/var/lib/postgresql/data -e POSTGRES_DB=dbapp -e POSTGRES_PASSWORD=... postgres:17-alpine
+   ```
+
+5. Cleaned up the orphaned anonymous volumes with `docker volume prune`.
+
+### What I learned
+
+**Pin the major version of a database image.** A tag like `alpine3.25` pins the operating system but not
+PostgreSQL, so it would move to the next major release on its own. PostgreSQL's on-disk format is not
+compatible across major versions, so the new server would refuse to start on the old data, and upgrading
+requires a migration (`pg_dump`/restore or `pg_upgrade`). `17-alpine` stays on 17 and still receives
+the compatible 17.x patch releases.
+
+**Configuration through environment variables.** The official image requires `POSTGRES_PASSWORD` and
+refuses to start without it. `POSTGRES_USER` and `POSTGRES_DB` are optional. All of them are only used
+when the data directory is empty: on later starts the log says `Database directory appears to contain a
+database; Skipping initialization`, so changing the password variable does not change the password of an
+existing database. Passwords given with `-e` are also visible in `docker inspect` and in the shell
+history, which I will address in the Compose step.
+
+**No published port.** PostgreSQL still listens on 5432 inside the container (`docker ps` shows `5432/tcp`
+with no host mapping). `-p` only forwards a host port to the container. Nothing outside Docker needs to
+reach the database: Tomcat will connect from another container on the same Docker network, and I can
+use `docker exec` to run `psql` inside the container. Not publishing the port keeps it off my network.
+
+**The first start runs twice.** The entrypoint runs `initdb` to create the data directory in
+`/var/lib/postgresql/data`, starts a temporary server that only listens on the Unix socket to create the
+database and run any scripts in `/docker-entrypoint-initdb.d/`, shuts it down, and then starts the real
+server as PID 1. The line `database system is ready to accept connections` appears twice, and only the
+second one means the database accepts network connections. Health checks should use `pg_isready`
+instead of searching the logs.
+
+**Local connections use trust authentication.** `initdb` warns that local connections (through the Unix
+socket inside the container) are trusted, which is why `psql` did not ask for a password. TCP
+connections, which the application will use, require one.
+
+**Anonymous volumes.** After recreating the container, `docker volume ls` listed three volumes I never
+created. `docker image inspect postgres:17-alpine` showed why: the image declares
+`"Volumes": {"/var/lib/postgresql/data": {}}`, so Docker creates an anonymous volume for every new
+container. `docker rm` does not delete anonymous volumes, so my table had not been destroyed; it was
+sitting in an orphaned volume with a random name that the new container knew nothing about. That leaks
+disk space (`docker volume prune` reclaimed 97 MB from three almost empty databases) and makes the data
+hard to find.
+
+**Named volumes.** With `-v pgdata:/var/lib/postgresql/data` the data lives in a volume that exists
+independently of any container, so a new container mounts the same data. The syntax is the same as a
+bind mount: a path (`/...` or `~/...`) means a bind mount to a folder I choose, a plain name means a
+volume managed by Docker under `/var/lib/docker/volumes`. Images hold software and configuration that do
+not change at runtime; volumes hold data that changes and must outlive the container. The database
+schema can be created by init scripts, but the data itself belongs in a volume. `docker volume prune`
+only removes anonymous volumes, so `pgdata` was safe.
+
+**Clean shutdown and the WAL.** `docker stop` sends `SIGTERM`, PostgreSQL shuts down cleanly and the next
+start logs `database system was shut down at ...`. After an unclean stop (`SIGKILL`, power loss) it would
+log `database system was interrupted` and replay the Write-Ahead Log, where every change is recorded
+before it is applied to the data files. That is how a committed transaction survives a crash. The
+periodic `checkpoint starting: time` entries (every 5 minutes by default) flush changed pages to disk so
+older WAL is no longer needed for recovery.
+
+### Troubleshooting
+
+**The container exited immediately.** My first attempt used `-e POSTGRES_DB:dbapp -e POSTGRES_PASSWORD:dbpass`,
+with `:` instead of `=`. Without `=`, `-e NAME` means "copy this variable from my shell", and no variable
+with that name existed, so nothing was passed. The container stopped with `Exited (1)` and
+`docker logs db` showed `superuser password is not specified`. A failed container is not removed
+automatically, so the name `db` was still taken until I ran `docker rm db`.
+
+**`psql` seemed to hang.** The prompt changed from `dbapp=#` to `dbapp-#` when I forgot the `;`.
+SQL statements end with a semicolon; `-` in the prompt means `psql` is waiting for the rest of the statement.

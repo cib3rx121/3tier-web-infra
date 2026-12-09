@@ -38,7 +38,7 @@ flowchart LR
 ## Progress
 
 - [x] Install Docker Engine (CLI) on WSL2 / Ubuntu
-- [ ] Run Nginx manually with `docker run`
+- [x] Run Nginx manually with `docker run`
 - [ ] Run PostgreSQL in a container with a persistent volume
 - [ ] Describe the services with Docker Compose
 - [ ] Package the Java app and run it on Tomcat

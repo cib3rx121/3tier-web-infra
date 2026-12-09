@@ -1,0 +1,52 @@
+# 3-Tier Web Infrastructure: Nginx, Tomcat and PostgreSQL
+
+A containerized three-tier setup for a Java web application, built with Docker.
+
+I'm building this project step by step to learn infrastructure fundamentals hands-on: containers,
+networking, reverse proxying, application servers and databases, along with the practices that keep
+them secure and reliable. It is still in progress. I document each step, including the problems I hit
+and how I solved them, in [docs/NOTES.md](docs/NOTES.md).
+
+## Target architecture
+
+```mermaid
+flowchart LR
+    user([Browser]) -->|"HTTP, only published port"| proxy
+    proxy["Tier 1: Nginx<br/>reverse proxy"]
+    app["Tier 2: Tomcat<br/>Java web app"]
+    db[("Tier 3: PostgreSQL<br/>persistent volume")]
+    proxy -->|"frontend network"| app
+    app -->|"backend network (internal)"| db
+```
+
+| Tier         | Technology | Role                                            |
+|--------------|------------|-------------------------------------------------|
+| Presentation | Nginx      | Reverse proxy, static content, security headers |
+| Application  | Tomcat     | Runs the Java web application (`.war`)          |
+| Data         | PostgreSQL | Persistent storage                              |
+
+## Design principles
+
+- One container per tier, so each one can be updated, scaled and isolated independently.
+- Only the reverse proxy is exposed to the host. The application and the database are reachable only
+  through internal Docker networks.
+- The Java application is compiled during the Docker image build (multi-stage), so Docker is the only
+  prerequisite.
+- Health checks control the startup order, but the application is also expected to recover on its own
+  if the database goes down later.
+
+## Progress
+
+- [x] Install Docker Engine (CLI) on WSL2 / Ubuntu
+- [ ] Run Nginx manually with `docker run`
+- [ ] Run PostgreSQL in a container with a persistent volume
+- [ ] Describe the services with Docker Compose
+- [ ] Package the Java app and run it on Tomcat
+- [ ] Connect the app to PostgreSQL
+- [ ] Put Nginx in front of Tomcat as a reverse proxy
+- [ ] Hardening: network isolation, health checks, non-root containers, least-privilege database user
+- [ ] CI pipeline with automated smoke tests
+
+## Requirements
+
+Docker Engine with the Compose plugin. Tested on Ubuntu 26.04 running under WSL2.

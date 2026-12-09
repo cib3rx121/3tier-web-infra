@@ -59,3 +59,53 @@ checks would have been:
 - `env | grep -i proxy` to look for proxy settings
 - `journalctl -u docker` to read the daemon logs
 - VPN or MTU issues, which are common under WSL2
+
+## Setting up Git and GitHub
+
+Before writing any infrastructure code I set up version control, so the history of the project shows
+how it evolved.
+
+### What I did
+
+1. Initialized the repository and renamed the default branch from `master` to `main` with
+   `git branch -m main`. I also set `init.defaultBranch main` globally so new repositories start on `main`.
+2. Configured my identity globally (`user.name` and `user.email`).
+3. Enabled "Keep my email addresses private" and "Block command line pushes that expose my email" on
+   GitHub, and used my GitHub noreply address as `user.email`.
+4. Generated an Ed25519 SSH key pair, added the public key to GitHub and checked it with
+   `ssh -T git@github.com`.
+5. Created an empty repository on GitHub, added it as the `origin` remote and pushed with
+   `git push -u origin main`.
+
+### What I learned
+
+`user.name` and `user.email` are just labels stored in each commit. Git does not verify them, and they
+have nothing to do with authentication. GitHub links a commit to an account by matching the email
+address, which is why it has to be a verified address or the noreply one. Proving who actually made a
+commit requires signed commits (GPG or SSH).
+
+Git does not validate configuration keys. I typed `user.mail` instead of `user.email` and Git stored it
+without complaining. `git config list --show-scope` was useful to see exactly what was set and where:
+`global` settings live in `~/.gitconfig`, `local` ones in the repository's `.git/config`.
+
+With SSH key authentication, GitHub only stores the public key. When I connect, the server sends a
+challenge that can only be answered with the private key, so the private key never leaves my machine.
+SSH enforces this by refusing to use a private key that other users can read, which is why
+`ssh-keygen` creates it with mode `600` inside a `700` directory, while the `.pub` file is `644`.
+
+The first time I connected, SSH asked me to confirm GitHub's host key fingerprint. Once accepted, it is
+stored in `~/.ssh/known_hosts` and SSH will warn me if it ever changes, which protects against
+man-in-the-middle attacks.
+
+`git commit --amend` does not edit a commit. It replaces it with a new one, which is why the hash changed.
+That is safe before pushing, but after pushing it rewrites shared history and requires a force push.
+
+### Troubleshooting: push asked for a username
+
+`git push` prompted for a username, which should never happen with SSH authentication.
+`git remote -v` showed that I had copied the HTTPS URL (`https://github.com/...`) instead of the SSH one
+(`git@github.com:...`). I fixed it with:
+
+```
+git remote set-url origin git@github.com:cib3rx121/3tier-web-infra.git
+```

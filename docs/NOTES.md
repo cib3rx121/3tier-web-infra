@@ -371,3 +371,98 @@ leaves the machine (here, the container), while `10.0.0.0/8`, `172.16.0.0/12` an
 the private ranges used by local networks, including Docker's own (`172.18.0.0/16` for this project,
 `172.17.0.0/16` for the default bridge). Docker's default bridge network does not offer this name
 resolution, which is one reason to let Compose create a network per project.
+
+## Step 4: Packaging the Java app and running it on Tomcat
+
+My background is C and Assembly, not Java, so the application code (`app/pom.xml` and a minimal
+servlet) was written with the help of an AI assistant. My part was understanding how a Java web
+application is built and deployed, writing the Dockerfile and adding the service to Compose.
+
+### What I did
+
+1. Wrote `app/Dockerfile` as a multi-stage build:
+
+   ```dockerfile
+   FROM maven:3.9-eclipse-temurin-21 AS build
+   WORKDIR /build
+   COPY pom.xml .
+   COPY src ./src
+   RUN mvn package
+   FROM tomcat:11.0-jre21-temurin
+   COPY --from=build /build/target/app.war /usr/local/tomcat/webapps/ROOT.war
+   ```
+
+2. Built the first stage on its own and checked the result with
+   `docker run --rm app:build ls -la /build/target`.
+3. Built the full image and tested it on its own with `docker run --rm -p 8081:8080 app:dev`, using
+   8081 on the host because Nginx already holds 8080.
+4. Added an `app` service to Compose with `build: ./app` and no published ports, and tested it from
+   the Nginx container with `docker compose exec web wget -qO- http://app:8080/hello`.
+
+### What I learned
+
+**How a Java web application maps to what I know from C.** `javac` compiles `.java` sources into
+`.class` files, which are bytecode for the JVM rather than machine code, so the same file runs on any
+platform with a JVM. A `.jar` bundles classes like a library, and a `.war` (web archive) is a ZIP with
+the whole web application in a layout Tomcat understands (`WEB-INF/classes/...`). Maven plays the role
+of `make` plus a package manager: `pom.xml` describes the build and Maven downloads the dependencies.
+A servlet has no `main()`. Tomcat is an HTTP server written in Java that loads the classes from the
+`.war`, much like a C program loading a plugin with `dlopen()`, and calls the servlet's `doGet()` as a
+callback for each request.
+
+**`provided` dependencies.** The servlet API is needed to compile but Tomcat already ships it, so Maven
+leaves it out of the `.war`, the same way you compile against libc headers without shipping libc.
+That is why the whole `app.war` is under 3 KB.
+
+**Multi-stage builds keep the toolchain out of the final image.** The first stage has the full JDK
+(compiler and tools), Maven, the dependencies Maven downloaded into `~/.m2`, the source code and the
+intermediate build output. Each `FROM` starts a new image from scratch, and only what is copied
+explicitly with `COPY --from=build` crosses over, here just the `.war`. The final image has only the
+JRE (the runtime, without the compiler), Tomcat and the application, so it is much smaller and contains
+less software that could have vulnerabilities. It is the same idea as compiling a C program on a build
+machine and shipping only the binary. `--from=build` refers to the stage named in `AS build`, not to an
+image tag; only the last stage gets the tag passed to `-t`, while earlier stages stay in the build cache.
+
+**Build cache and layer order.** The second build took 1 second instead of 105, with every step marked
+`CACHED`. Each instruction produces a layer, and Docker reuses it when the instruction and its inputs
+(for `COPY`, the checksum of the files) have not changed. Once one step changes, every step after it
+runs again. With my current Dockerfile, editing a single line of Java invalidates `COPY src`, so
+`mvn package` runs again and re-downloads all dependencies. Copying `pom.xml` first and running
+`mvn dependency:go-offline` before copying `src` would keep the dependencies cached until `pom.xml`
+changes. The general rule is to put what changes rarely before what changes often. Compose uses the
+same BuildKit cache, so `docker compose up --build` was also fully cached.
+
+**Images have a default command.** Running `docker run app:build` with no command started `mvn` with
+no arguments, which failed with `No goals have been specified`, because the image inherits `CMD` from
+the Maven base image. Anything after the image name replaces that command. The final image inherits
+`catalina.sh run` from the Tomcat image, so it needs no `CMD` of its own. `--rm` removes the container
+as soon as it exits, which is handy for one-off commands.
+
+**Context paths.** Tomcat uses the file name in `webapps/` as the URL path: `app.war` is served under
+`/app/` and `ROOT.war` at `/`. I tested both: with `ROOT.war`, `/hello` returned 200 and `/app/hello`
+returned 404. The location of `webapps/` comes from the image's `CATALINA_HOME`, which is
+`/usr/local/tomcat`.
+
+**Reading Tomcat's startup log.** The log shows the HTTP connector (`http-nio-8080`) starting, the
+deployment of `ROOT.war` and the total startup time, which was under a second.
+
+**The 404 page leaks the server version.** Tomcat's default error page ends with
+`Apache Tomcat/11.0.30`, which tells an attacker exactly which vulnerabilities to look for. This is the
+same problem `server_tokens off` solves in Nginx, and I will deal with it in the hardening step.
+
+**The application tier stays private.** In Compose the `app` service has no `ports:` entry, so
+`docker compose ps` shows `8080/tcp` with no host mapping and the service cannot be reached from my
+machine. Nginx reaches it as `app:8080` through Docker's DNS, which is how it will forward requests once
+it becomes the reverse proxy.
+
+### Troubleshooting
+
+**`docker build` requires 1 argument.** I forgot the trailing `.`, the build context. It is the folder
+whose files `COPY` can use, and the error is reported by `docker buildx build` because `docker build`
+runs on BuildKit.
+
+**`COPY scr ./src` failed.** A typo in the source path. Unlike `-v` with a missing host folder, `COPY`
+fails immediately when the source does not exist, which is the behaviour I want.
+
+**No `target/` folder on my machine.** Running `ls` in `app/` showed no build output, because the build
+happened inside the image. To inspect it I had to run `ls` in a container created from the image.

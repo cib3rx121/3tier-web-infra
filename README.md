@@ -41,7 +41,7 @@ flowchart LR
 - [x] Run Nginx manually with `docker run`
 - [x] Run PostgreSQL in a container with a persistent volume
 - [x] Describe the services with Docker Compose
-- [ ] Package the Java app and run it on Tomcat
+- [x] Package the Java app and run it on Tomcat
 - [ ] Connect the app to PostgreSQL
 - [ ] Put Nginx in front of Tomcat as a reverse proxy
 - [ ] Hardening: network isolation, health checks, non-root containers, least-privilege database user
@@ -53,8 +53,9 @@ Docker Engine with the Compose plugin. Tested on Ubuntu 26.04 running under WSL2
 
 ## Running it
 
-At this stage the stack runs Nginx serving a static page and PostgreSQL with a persistent volume.
-The Java application tier comes next.
+At this stage the three tiers run side by side but are not wired together yet: Nginx serves a static
+page, Tomcat runs a minimal Java servlet, and PostgreSQL stores its data in a persistent volume.
+Connecting the application to the database and putting Nginx in front of Tomcat are the next steps.
 
 Credentials are not stored in the repository. Copy the example file and set your own password:
 
@@ -68,9 +69,16 @@ cp .env.example .env
 Then start the stack:
 
 ```
-docker compose up -d
+docker compose up -d --build
 docker compose ps
 curl http://localhost:8080
+```
+
+Tomcat does not publish any port to the host. To reach it, go through the Docker network from the
+Nginx container:
+
+```
+docker compose exec web wget -qO- http://app:8080/hello
 ```
 
 `docker compose down` stops and removes the containers but keeps the database volume.

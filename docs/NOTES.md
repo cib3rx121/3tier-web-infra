@@ -1,5 +1,7 @@
 # Learning Log
 
+**English** | [Português](NOTES.pt.md)
+
 Notes on each step of the project: what I did, what I learned and the problems I ran into.
 
 ## Step 1a: Installing Docker Engine on WSL2
@@ -571,3 +573,120 @@ invalid and stopped Tomcat from loading the pool. Attributes must be written as 
 **Typos in commands.** Running `wget` with no arguments printed BusyBox's help, and a mistyped
 `wgetdocker` failed with `executable file not found in $PATH`, because `docker compose exec` tries to run
 the given name as a program inside the container.
+
+## Step 6: Putting Nginx in front of Tomcat as a reverse proxy
+
+The goal of this step was to make Nginx the single entry point: it serves static content itself and
+forwards dynamic requests to Tomcat, while Tomcat still learns who the real client is.
+
+I wrote the first version of the Nginx configuration (`server`, `listen`, a `location /` with
+`proxy_pass`) and the `proxy_set_header` lines. At my request, the AI assistant added the `location = /`
+block for the static page and the `RemoteIpValve` in `ROOT.xml`, after explaining how each works, and
+extended the Java `/hello` endpoint to show the client address. It also wrote the landing page
+(`nginx/html/index.html`).
+
+### What I did
+
+1. Looked at the image's default `/etc/nginx/conf.d/default.conf` to understand `server`, `listen`,
+   `location`, `root`, `index` and `error_page`.
+2. Wrote `nginx/conf.d/default.conf` and mounted it read-only over the default file in the `web` service.
+3. Served the static `index.html` at `/` from Nginx and forwarded everything else to `app:8080`.
+4. Added the standard proxy headers so Tomcat receives the original host, client address and protocol.
+5. Configured Tomcat's `RemoteIpValve` to trust those headers when they come from the proxy.
+
+The final configuration:
+
+```nginx
+server {
+    listen 80;
+
+    location = / {
+        root /usr/share/nginx/html;
+        try_files /index.html =404;
+    }
+
+    location / {
+        proxy_pass http://app:8080;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+### What I learned
+
+**Nginx configuration is made of nested contexts.** Every directive ends with `;` and is only valid in
+certain blocks. `proxy_pass` belongs inside a `location`, because Nginx needs to know which paths it
+applies to; putting it directly in `server` stopped Nginx with
+`[emerg] "proxy_pass" directive is not allowed here`. `nginx -t` checks the configuration before it is
+used, so I run it after every change.
+
+**How Nginx maps a request to a file.** `root` is prepended to the request path, so `/images/logo.png`
+becomes `/usr/share/nginx/html/images/logo.png`. `index` only applies when the request is for a directory,
+and it works through an internal redirect: `/` becomes `/index.html`, which is matched against the
+locations again.
+
+**Choosing a location.** An exact match (`location = /`) always wins over a prefix match (`location /`),
+regardless of the order in the file. That lets `/` be served by Nginx while `/notes`, `/health` and
+anything else go to Tomcat. Inside `location = /` I used `try_files /index.html =404` instead of `index`:
+the internal redirect made by `index` would produce `/index.html`, which matches `location /` and would
+have been sent to Tomcat. `try_files` serves the file directly. The responses show who answered: the
+static page has a `Last-Modified` header, which Nginx adds when it serves a file from disk.
+
+**`proxy_pass` uses Docker's DNS.** `http://app:8080` is the Compose service name and Tomcat's port inside
+the network. Two different "8080"s are involved: the host port published by `ports: "8080:80"`, which
+leads to Nginx's port 80, and Tomcat's own port 8080 inside the network. They only share a number by
+coincidence. `curl localhost:80` failed because nothing is published on the host's port 80.
+
+**Checking what is actually exposed.** `ss -tulpn` on the host showed that the only port Docker opened was
+8080, held by `docker-proxy`, the process that forwards host traffic to the container. Neither Tomcat's
+8080 nor PostgreSQL's 5432 appears, so they cannot be reached from my network.
+
+**Version disclosure.** A request for `/`, before Nginx served it, returned Tomcat's 404 page with
+`Apache Tomcat/11.0.30` in the body and `Server: nginx/1.27.5` in the headers, revealing the exact
+version of both tiers in a single response. Both will be hidden in the hardening step.
+
+**A reverse proxy hides the client from the backend.** Tomcat's access log and `request.getRemoteAddr()`
+showed the Nginx container's address for every request, the same way Nginx itself had seen Docker's
+gateway in step 1b. The fix has two halves:
+
+- Nginx adds headers describing the original request: `Host` (the host and port the browser asked for,
+  instead of `app:8080`), `X-Real-IP`, `X-Forwarded-For` (a list to which each proxy appends the address it
+  received the request from, via `$proxy_add_x_forwarded_for`) and `X-Forwarded-Proto` (`http` or `https`,
+  which will matter once Nginx terminates TLS).
+- Tomcat's `RemoteIpValve` replaces the client address and protocol with the values from those headers,
+  but only when the request comes from a trusted proxy. By default `internalProxies` covers the private
+  ranges, which include the Docker network. A request from anywhere else with a forged `X-Forwarded-For`
+  is ignored, otherwise any client could claim to be any address.
+
+The `/hello` endpoint showed each stage:
+
+| Stage                  | Client IP seen by Tomcat | `X-Forwarded-For` |
+|------------------------|--------------------------|-------------------|
+| Proxy only             | `172.18.0.2` (Nginx)     | `null`            |
+| Headers added in Nginx | `172.18.0.2` (Nginx)     | `172.18.0.1`      |
+| `RemoteIpValve` added  | `172.18.0.1`             | `172.18.0.1`      |
+
+`172.18.0.1` is the gateway of the Docker network, because `docker-proxy` NATs the traffic; on a real
+server it would be the client's public address.
+
+**Container IP addresses are not stable.** After rebooting, `172.18.0.2` belonged to the Nginx container,
+whereas earlier it had been the database: containers get addresses in the order they start. That is why
+every reference in the configuration uses service names, never IP addresses.
+
+### Troubleshooting
+
+**A missing `$`.** I first wrote `proxy_set_header X-Real-IP remote_addr;`. Without `$` Nginx sends the
+literal text `remote_addr`, and `nginx -t` does not complain because the value is syntactically valid.
+Only testing the result reveals this kind of mistake.
+
+**The IPv6 script could not modify the config.** With my file mounted read-only, the image's
+`10-listen-on-ipv6-by-default.sh` logged `can not modify /etc/nginx/conf.d/default.conf (read-only file
+system?)`. This is informational: the script normally edits the default file to add an IPv6 listener,
+and now the configuration is entirely mine.
+
+**Tabs in configuration files.** Some lines were indented with tabs and others with spaces, which looks
+aligned in one editor and misaligned in another, including on GitHub. Setting `expandtab` in Neovim makes
+the Tab key insert spaces.

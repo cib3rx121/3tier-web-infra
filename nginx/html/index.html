@@ -2,10 +2,297 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Nginx bind</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>3-Tier Web Infrastructure</title>
+  <!--
+    This page is served directly by Nginx. Only "/" is served from disk; every other
+    path is forwarded to Tomcat, so styles and scripts are kept inline.
+    Both languages live in this file: elements marked data-lang="en" or data-lang="pt"
+    are shown or hidden by the language switch.
+  -->
+  <style>
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      color: #1f2328;
+      background: #f6f8fa;
+      line-height: 1.5;
+    }
+    main {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 2.5rem 1.25rem 3rem;
+    }
+    h1 { margin: 0 0 0.25rem; font-size: 1.75rem; }
+    h2 { margin: 2rem 0 0.75rem; font-size: 1.15rem; }
+    p { margin: 0.5rem 0; }
+    .subtitle { color: #59636e; margin-top: 0; }
+    .lang-switch { display: flex; justify-content: flex-end; gap: 0.25rem; margin-bottom: 1rem; }
+    .lang-switch button {
+      padding: 0.2rem 0.6rem;
+      border: 1px solid #d1d9e0;
+      border-radius: 6px;
+      background: #fff;
+      color: #1f2328;
+      font-size: 0.85rem;
+      cursor: pointer;
+    }
+    .lang-switch button[aria-pressed="true"] { background: #1f2328; border-color: #1f2328; color: #fff; }
+    html[lang="en"] [data-lang="pt"],
+    html[lang="pt"] [data-lang="en"] { display: none; }
+    .tiers {
+      display: flex;
+      align-items: stretch;
+      gap: 0.5rem;
+      margin: 1rem 0;
+    }
+    .tier {
+      flex: 1;
+      background: #fff;
+      border: 1px solid #d1d9e0;
+      border-radius: 6px;
+      padding: 0.75rem;
+    }
+    .tier strong { display: block; }
+    .tier span { color: #59636e; font-size: 0.9rem; }
+    .arrow { align-self: center; color: #59636e; }
+    table { border-collapse: collapse; width: 100%; background: #fff; }
+    th, td {
+      text-align: left;
+      padding: 0.5rem 0.75rem;
+      border: 1px solid #d1d9e0;
+      font-size: 0.95rem;
+    }
+    th { background: #f0f3f6; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
+    a { color: #0969da; }
+    form { display: flex; gap: 0.5rem; margin: 0.75rem 0; }
+    input[type="text"] {
+      flex: 1;
+      padding: 0.45rem 0.6rem;
+      border: 1px solid #d1d9e0;
+      border-radius: 6px;
+      font-size: 1rem;
+    }
+    form button {
+      padding: 0.45rem 1rem;
+      border: 1px solid #1f883d;
+      border-radius: 6px;
+      background: #1f883d;
+      color: #fff;
+      font-size: 1rem;
+      cursor: pointer;
+    }
+    ul.notes {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      background: #fff;
+      border: 1px solid #d1d9e0;
+      border-radius: 6px;
+    }
+    ul.notes li { padding: 0.5rem 0.75rem; border-top: 1px solid #d1d9e0; }
+    ul.notes li:first-child { border-top: 0; }
+    .status { color: #59636e; font-size: 0.9rem; min-height: 1.4em; }
+    footer { margin-top: 2.5rem; color: #59636e; font-size: 0.9rem; }
+    @media (max-width: 600px) {
+      .tiers { flex-direction: column; }
+      .arrow { transform: rotate(90deg); }
+    }
+  </style>
 </head>
 <body>
-  <h1>Hello</h1>
-  <p>This file lives on the host and is served by Nginx through a bind mount.</p>
+  <main>
+    <div class="lang-switch">
+      <button type="button" data-set-lang="en" aria-pressed="true">EN</button>
+      <button type="button" data-set-lang="pt" aria-pressed="false">PT</button>
+    </div>
+
+    <h1 data-lang="en">3-Tier Web Infrastructure</h1>
+    <h1 data-lang="pt">Infraestrutura Web em 3 Camadas</h1>
+    <p class="subtitle" data-lang="en">Nginx, Tomcat and PostgreSQL running in Docker containers.</p>
+    <p class="subtitle" data-lang="pt">Nginx, Tomcat e PostgreSQL a correr em contentores Docker.</p>
+
+    <p data-lang="en">
+      This page comes straight from Nginx. The notes below are requested from the Java application
+      running on Tomcat, which stores them in PostgreSQL. Only Nginx is reachable from outside;
+      Tomcat and the database live on the internal Docker network.
+    </p>
+    <p data-lang="pt">
+      Esta página é servida diretamente pelo Nginx. As notas abaixo são pedidas à aplicação Java que
+      corre no Tomcat, que as guarda no PostgreSQL. Só o Nginx é acessível a partir do exterior;
+      o Tomcat e a base de dados estão na rede interna do Docker.
+    </p>
+
+    <div class="tiers">
+      <div class="tier">
+        <strong>Nginx</strong>
+        <span data-lang="en">Reverse proxy and static content</span>
+        <span data-lang="pt">Reverse proxy e conteúdo estático</span>
+      </div>
+      <div class="arrow">&rarr;</div>
+      <div class="tier">
+        <strong>Tomcat</strong>
+        <span data-lang="en">Java application, connection pool</span>
+        <span data-lang="pt">Aplicação Java, pool de ligações</span>
+      </div>
+      <div class="arrow">&rarr;</div>
+      <div class="tier">
+        <strong>PostgreSQL</strong>
+        <span data-lang="en">Data in a persistent volume</span>
+        <span data-lang="pt">Dados num volume persistente</span>
+      </div>
+    </div>
+
+    <h2 data-lang="en">Notes</h2>
+    <h2 data-lang="pt">Notas</h2>
+    <form id="note-form">
+      <input type="text" id="note-text" name="text" maxlength="100" required>
+      <button type="submit" id="note-button"></button>
+    </form>
+    <p class="status" id="status"></p>
+    <ul class="notes" id="notes"></ul>
+
+    <h2 data-lang="en">Endpoints</h2>
+    <h2 data-lang="pt">Endpoints</h2>
+    <table>
+      <tr>
+        <th data-lang="en">Path</th><th data-lang="pt">Caminho</th>
+        <th data-lang="en">Served by</th><th data-lang="pt">Servido por</th>
+        <th data-lang="en">Description</th><th data-lang="pt">Descrição</th>
+      </tr>
+      <tr>
+        <td><code>/</code></td>
+        <td>Nginx</td>
+        <td data-lang="en">This page</td><td data-lang="pt">Esta página</td>
+      </tr>
+      <tr>
+        <td><a href="/notes"><code>/notes</code></a></td>
+        <td>Tomcat</td>
+        <td data-lang="en">Notes stored in PostgreSQL (GET lists, POST adds)</td>
+        <td data-lang="pt">Notas guardadas no PostgreSQL (GET lista, POST acrescenta)</td>
+      </tr>
+      <tr>
+        <td><a href="/health"><code>/health</code></a></td>
+        <td>Tomcat</td>
+        <td data-lang="en"><code>OK</code> if the database is reachable</td>
+        <td data-lang="pt"><code>OK</code> se a base de dados estiver acessível</td>
+      </tr>
+      <tr>
+        <td><a href="/hello"><code>/hello</code></a></td>
+        <td>Tomcat</td>
+        <td data-lang="en">Container name and the client address Tomcat sees</td>
+        <td data-lang="pt">Nome do contentor e endereço do cliente visto pelo Tomcat</td>
+      </tr>
+    </table>
+
+    <footer>
+      <span data-lang="en">Source and notes:</span>
+      <span data-lang="pt">Código e notas:</span>
+      <a href="https://github.com/cib3rx121/3tier-web-infra">github.com/cib3rx121/3tier-web-infra</a>
+    </footer>
+  </main>
+
+  <script>
+    // Texts set from JavaScript (placeholders, button labels and status messages).
+    const messages = {
+      en: {
+        title: "3-Tier Web Infrastructure",
+        placeholder: "Write a note",
+        add: "Add",
+        added: "Note added.",
+        notSaved: "The note was not saved (HTTP {status}).",
+        loadFailed: "Could not load notes (HTTP {status}).",
+        unreachable: "Could not reach the application."
+      },
+      pt: {
+        title: "Infraestrutura Web em 3 Camadas",
+        placeholder: "Escreve uma nota",
+        add: "Acrescentar",
+        added: "Nota acrescentada.",
+        notSaved: "A nota não foi guardada (HTTP {status}).",
+        loadFailed: "Não foi possível carregar as notas (HTTP {status}).",
+        unreachable: "Não foi possível contactar a aplicação."
+      }
+    };
+
+    const list = document.getElementById("notes");
+    const status = document.getElementById("status");
+    const form = document.getElementById("note-form");
+    const input = document.getElementById("note-text");
+    const button = document.getElementById("note-button");
+    let lang = "en";
+
+    function text(key, httpStatus) {
+      return messages[lang][key].replace("{status}", httpStatus);
+    }
+
+    function setLanguage(newLang) {
+      lang = newLang;
+      document.documentElement.lang = lang;
+      document.title = text("title");
+      input.placeholder = text("placeholder");
+      button.textContent = text("add");
+      status.textContent = "";
+      for (const b of document.querySelectorAll("[data-set-lang]")) {
+        b.setAttribute("aria-pressed", String(b.dataset.setLang === lang));
+      }
+      try { localStorage.setItem("lang", lang); } catch (e) { /* storage disabled */ }
+    }
+
+    for (const b of document.querySelectorAll("[data-set-lang]")) {
+      b.addEventListener("click", () => setLanguage(b.dataset.setLang));
+    }
+
+    // Saved choice first, then the browser language, then English.
+    function savedLanguage() {
+      try { return localStorage.getItem("lang"); } catch (e) { return null; }
+    }
+    const saved = savedLanguage();
+    const browserIsPortuguese = (navigator.language || "").toLowerCase().startsWith("pt");
+    setLanguage(messages[saved] ? saved : (browserIsPortuguese ? "pt" : "en"));
+
+    // GET /notes returns one note per line, in the form "id: text".
+    async function loadNotes() {
+      try {
+        const response = await fetch("/notes", { cache: "no-store" });
+        if (!response.ok) {
+          status.textContent = text("loadFailed", response.status);
+          return;
+        }
+        const lines = (await response.text()).split("\n").filter(line => line.trim() !== "");
+        list.replaceChildren();
+        for (const line of lines) {
+          const item = document.createElement("li");
+          item.textContent = line; // textContent, never innerHTML: notes are user input
+          list.appendChild(item);
+        }
+      } catch (error) {
+        status.textContent = text("unreachable");
+      }
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      status.textContent = "";
+      try {
+        const response = await fetch("/notes", {
+          method: "POST",
+          body: new URLSearchParams({ text: input.value })
+        });
+        if (response.ok) {
+          input.value = "";
+          status.textContent = text("added");
+          await loadNotes();
+        } else {
+          status.textContent = text("notSaved", response.status);
+        }
+      } catch (error) {
+        status.textContent = text("unreachable");
+      }
+    });
+
+    loadNotes();
+  </script>
 </body>
 </html>

@@ -1,0 +1,715 @@
+# Registo de Aprendizagem
+
+[English](NOTES.md) | **Português**
+
+Notas sobre cada etapa do projeto: o que fiz, o que aprendi e os problemas que encontrei.
+
+## Etapa 1a: Instalar o Docker Engine no WSL2
+
+Ambiente: Windows com WSL2, Ubuntu 26.04 LTS, com systemd ativo.
+
+Instalei o Docker Engine a partir do repositório apt oficial do Docker e uso-o apenas pela linha de
+comandos, sem o Docker Desktop. É mais parecido com a forma como o Docker corre num servidor Linux real.
+
+### O que fiz
+
+1. Acrescentei a chave GPG e o repositório apt do Docker e instalei `docker-ce`, `docker-ce-cli`,
+   `containerd.io`, `docker-buildx-plugin` e `docker-compose-plugin`.
+2. Ativei o serviço no arranque com `systemctl enable docker`.
+3. Acrescentei o meu utilizador ao grupo `docker` para poder correr `docker` sem `sudo`.
+4. Verifiquei a instalação com `docker version`, `docker compose version` e `docker run hello-world`.
+
+### O que aprendi
+
+O Docker é um sistema cliente-servidor. O comando `docker` é apenas um cliente que envia pedidos ao
+daemon (`dockerd`) através de um socket Unix em `/run/docker.sock`. O `docker version` mostra os dois
+lados: se só aparecer a secção Client, o daemon não está a correr ou eu não tenho acesso ao socket.
+
+O daemon delega o trabalho propriamente dito noutros componentes:
+
+```
+docker (CLI) -> dockerd -> containerd -> runc -> contentor
+```
+
+O `runc` é a peça que cria o contentor, que não passa de um processo Linux normal, isolado com
+namespaces e limitado com cgroups. Ao contrário de uma máquina virtual, um contentor partilha o kernel
+do host.
+
+Pertencer ao grupo `docker` equivale, na prática, a ter acesso de root. O daemon corre como root, por isso
+quem consegue falar com o socket dele pode, por exemplo, arrancar um contentor que monta todo o sistema
+de ficheiros do host. O acesso a este grupo deve ser tratado com o mesmo cuidado que o `sudo`.
+
+Uma imagem é um modelo só de leitura. Um contentor é uma instância em execução criada a partir de uma
+imagem.
+
+### Resolução de problemas: timeout ao descarregar o hello-world
+
+O primeiro `docker run hello-world` falhou com:
+
+```
+Error response from daemon: ... Get "https://registry-1.docker.io/v2/library/hello-world/manifests/sha256:...":
+net/http: timeout awaiting response headers
+```
+
+Dois detalhes da mensagem ajudaram a delimitar o problema. Primeiro, o erro veio do daemon, que é o
+componente que descarrega as imagens. Se fosse preciso um proxy, teria de ser configurado no serviço
+systemd do daemon e não apenas na minha shell. Segundo, o URL já incluía o digest da imagem, o que
+significa que a resolução DNS e o primeiro pedido ao Docker Hub tinham funcionado. A rede estava
+acessível, mas instável.
+
+Repetir o comando funcionou, por isso foi um problema de rede temporário. Se continuasse a falhar, as
+minhas próximas verificações seriam:
+
+- `curl -sI https://registry-1.docker.io/v2/` para testar a ligação fora do Docker (espera-se uma resposta `401`)
+- `env | grep -i proxy` para procurar configurações de proxy
+- `journalctl -u docker` para ler os logs do daemon
+- problemas de VPN ou de MTU, que são comuns no WSL2
+
+## Configurar o Git e o GitHub
+
+Antes de escrever qualquer código de infraestrutura, configurei o controlo de versões, para que o
+histórico do projeto mostre como foi evoluindo.
+
+### O que fiz
+
+1. Inicializei o repositório e mudei o nome da branch por defeito de `master` para `main` com
+   `git branch -m main`. Também defini `init.defaultBranch main` globalmente, para que os novos
+   repositórios comecem em `main`.
+2. Configurei a minha identidade globalmente (`user.name` e `user.email`).
+3. Ativei "Keep my email addresses private" e "Block command line pushes that expose my email" no
+   GitHub e usei o meu endereço noreply do GitHub como `user.email`.
+4. Gerei um par de chaves SSH Ed25519, acrescentei a chave pública ao GitHub e testei com
+   `ssh -T git@github.com`.
+5. Criei um repositório vazio no GitHub, acrescentei-o como remote `origin` e fiz push com
+   `git push -u origin main`.
+
+### O que aprendi
+
+O `user.name` e o `user.email` são apenas etiquetas guardadas em cada commit. O Git não os verifica e não
+têm nada a ver com autenticação. O GitHub associa um commit a uma conta pelo endereço de email, e é por
+isso que tem de ser um endereço verificado ou o noreply. Provar quem fez realmente um commit exige
+commits assinados (GPG ou SSH).
+
+O Git não valida as chaves de configuração. Escrevi `user.mail` em vez de `user.email` e o Git guardou-a
+sem se queixar. O `git config list --show-scope` foi útil para ver exatamente o que estava definido e
+onde: as definições `global` ficam em `~/.gitconfig` e as `local` no `.git/config` do repositório.
+
+Com autenticação por chave SSH, o GitHub só guarda a chave pública. Quando me ligo, o servidor envia um
+desafio que só pode ser respondido com a chave privada, por isso a chave privada nunca sai da minha
+máquina. O SSH reforça isto recusando-se a usar uma chave privada que outros utilizadores consigam ler, e
+é por isso que o `ssh-keygen` a cria com permissões `600` dentro de uma pasta `700`, enquanto o ficheiro
+`.pub` fica com `644`.
+
+Na primeira ligação, o SSH pediu-me para confirmar a fingerprint da chave do servidor do GitHub. Depois
+de aceite, fica guardada em `~/.ssh/known_hosts`, e o SSH avisa-me se alguma vez mudar, o que protege
+contra ataques man-in-the-middle.
+
+O `git commit --amend` não edita um commit: substitui-o por um novo, e é por isso que o hash mudou. É
+seguro antes do push, mas depois do push reescreve histórico partilhado e obriga a um force push.
+
+### Resolução de problemas: o push pediu um username
+
+O `git push` pediu um username, o que nunca deve acontecer com autenticação SSH. O `git remote -v` mostrou
+que eu tinha copiado o URL HTTPS (`https://github.com/...`) em vez do SSH (`git@github.com:...`).
+Corrigi com:
+
+```
+git remote set-url origin git@github.com:cib3rx121/3tier-web-infra.git
+```
+
+## Etapa 1b: Correr o Nginx manualmente com docker run
+
+Antes de usar o Docker Compose, quis perceber o que ele faz por mim, por isso corri primeiro o Nginx à mão.
+
+### O que fiz
+
+1. Arranquei o Nginx em segundo plano, publicando o porto 8080 do host para o porto 80 do contentor:
+
+   ```
+   docker run -d --name web -p 8080:80 nginx:1.27-alpine
+   ```
+
+2. Inspecionei-o com `docker ps`, `docker logs web` e `docker exec -it web sh`.
+3. Recriei o contentor com um bind mount, para o Nginx servir uma página a partir de uma pasta da minha
+   máquina:
+
+   ```
+   docker run -d --name web -p 8080:80 -v ~/Projetos/nginx_teste:/usr/share/nginx/html:ro nginx:1.27-alpine
+   ```
+
+### O que aprendi
+
+**Tags fixas.** Usei `nginx:1.27-alpine` em vez de `latest`. A `latest` muda sempre que sai uma versão
+nova, por isso o mesmo comando podia dar-me um Nginx diferente daqui a uns meses. O Alpine é uma
+distribuição mínima (musl e busybox, `sh` em vez de `bash`), o que mantém a imagem pequena e reduz a
+superfície de ataque.
+
+**Portos publicados.** O `-p 8080:80` liga o porto 8080 do host ao porto 80 dentro do contentor. O
+`docker ps` mostrou `0.0.0.0:8080->80/tcp`, o que significa que o porto está aberto em todas as
+interfaces de rede e não só para a minha máquina. Em desenvolvimento local, `-p 127.0.0.1:8080:80`
+limitá-lo-ia ao localhost.
+
+**Logs.** A imagem oficial envia os logs de acesso e de erro do Nginx para o stdout e o stderr, que é o
+que o `docker logs` lê. A aplicação não gere ficheiros de log: é a plataforma que recolhe o output. O IP
+do cliente no log de acesso era `172.17.0.1`, o gateway da rede bridge por defeito do Docker, e não o meu
+endereço real, porque o Docker faz NAT ao tráfego. Isto vai ser importante quando o Nginx estiver à frente
+do Tomcat. O 404 para `/favicon.ico` era só o browser a pedir o ícone do separador. A mensagem de erro
+terminava com `(2: No such file or directory)`, que é o errno `ENOENT` da chamada `open()` em C.
+
+**Processos dentro do contentor.** O `ps` mostrou apenas alguns processos, porque o contentor tem o seu
+próprio PID namespace:
+
+- O processo master do Nginx corre como root e é o PID 1. Precisa de root para abrir o porto 80.
+- Os processos worker, que tratam os pedidos, correm como o utilizador sem privilégios `nginx`. Eram 12,
+  um por thread do CPU (`worker_processes auto`).
+- O Nginx corre com `daemon off;`. Um contentor vive enquanto o seu PID 1 viver, por isso, se o Nginx
+  passasse para segundo plano como faria num servidor normal, o contentor parava logo.
+
+**Os contentores são descartáveis.** Os portos e os mounts ficam definidos quando o contentor é criado.
+Para acrescentar um bind mount, tive de parar, remover e recriar o contentor; o `docker update` só altera
+limites de recursos e a política de restart. Isto é intencional: a configuração vive no comando (mais
+tarde, no ficheiro do Compose) e os dados vivem fora do contentor, por isso recriá-lo não custa nada. As
+alterações feitas à mão dentro de um contentor perdem-se quando ele é removido.
+
+**Imagem vs. contentor.** Uma imagem é um modelo só de leitura, feito de camadas partilhadas entre imagens.
+Um contentor acrescenta por cima uma camada fina de escrita (copy-on-write). Remover o contentor apaga essa
+camada mas mantém a imagem, por isso o `docker run` seguinte arranca logo a partir da cópia local. Um nome
+de imagem como `nginx:1.27-alpine` é a forma abreviada de `docker.io/library/nginx:1.27-alpine`.
+
+**Bind mounts.** Um bind mount não é uma cópia nem um symlink: o kernel faz a mesma pasta do host aparecer
+noutro caminho, dentro do mount namespace do contentor. Editar o `index.html` no host teve efeito
+imediato, sem reiniciar nada. O mount também tapa o que a imagem tinha nesse caminho, e é por isso que o
+`50x.html` da imagem desapareceu de `/usr/share/nginx/html`.
+
+**Mounts só de leitura.** Com `:ro`, o `touch` dentro do contentor falhou com `Read-only file system`,
+mesmo como root. A restrição é imposta pelo kernel ao nível do mount. O Nginx só precisa de ler as
+páginas, por isso dar-lhe acesso de escrita a uma pasta do host violaria o princípio do menor privilégio.
+
+### Resolução de problemas
+
+**Erro no nome da imagem.** Escrevi primeiro `ngix` e recebi `pull access denied ... repository does not
+exist or may require 'docker login'`. O registry dá a mesma resposta quer o repositório não exista quer
+seja privado, para não revelar que repositórios privados existem. O erro também lembra o typosquatting:
+há atacantes que publicam imagens com nomes parecidos com os de imagens populares, por isso vale a pena
+confirmar que uma imagem é oficial.
+
+**Erro no caminho do bind mount.** Escrevi `nginx_test` em vez de `nginx_teste`. O Docker não deu erro:
+criou uma pasta `nginx_test` nova e vazia, pertencente ao root (o daemon corre como root), e montou-a,
+por isso o Nginx não tinha nada para servir. O `--mount type=bind,source=...,target=...` é mais rigoroso
+e falha se o caminho de origem não existir. Consegui apagar a pasta vazia do root sem `sudo`, porque
+remover uma entrada de uma pasta só exige permissão de escrita na pasta-mãe, que é minha.
+
+**O browser continuava a mostrar a página por defeito.** O `curl http://localhost:8080` devolvia a minha
+página, e o `docker logs` não mostrava nenhum pedido novo quando eu fazia refresh, por isso o Firefox
+estava a responder a partir da cache. A página por defeito tinha uma data `Last-Modified` antiga e nenhum
+cabeçalho `Cache-Control`, por isso o browser aplicou heuristic caching e guardou-a. Um refresh forçado
+(Ctrl+Shift+R) resolveu. Lição: testar primeiro com o `curl`, que não tem cache.
+
+## Etapa 2: Correr o PostgreSQL num contentor
+
+O objetivo desta etapa foi correr a camada de dados sozinha e perceber onde ficam os seus dados.
+
+### O que fiz
+
+1. Arranquei o PostgreSQL sem publicar nenhum porto:
+
+   ```
+   docker run -d --name db -e POSTGRES_DB=dbapp -e POSTGRES_PASSWORD=... postgres:17-alpine
+   ```
+
+2. Liguei-me com o cliente `psql` que vem na imagem, criei uma tabela e inseri algumas linhas:
+
+   ```
+   docker exec -it db psql -U postgres -d dbapp
+   ```
+
+3. Removi o contentor, criei um novo com o mesmo comando e descobri que a tabela tinha desaparecido.
+4. Recriei o contentor com um volume com nome, inseri dados outra vez, removi e recriei o contentor e
+   confirmei que os dados continuavam lá:
+
+   ```
+   docker run -d --name db -v pgdata:/var/lib/postgresql/data -e POSTGRES_DB=dbapp -e POSTGRES_PASSWORD=... postgres:17-alpine
+   ```
+
+5. Limpei os volumes anónimos órfãos com `docker volume prune`.
+
+### O que aprendi
+
+**Fixar a versão maior numa imagem de base de dados.** Uma tag como `alpine3.25` fixa o sistema operativo,
+mas não o PostgreSQL, por isso passaria sozinha para a versão maior seguinte. O formato em disco do
+PostgreSQL não é compatível entre versões maiores, por isso o servidor novo recusar-se-ia a arrancar com
+os dados antigos, e a atualização exige uma migração (`pg_dump`/restore ou `pg_upgrade`). A `17-alpine`
+mantém-se na 17 e continua a receber as correções compatíveis 17.x.
+
+**Configuração através de variáveis de ambiente.** A imagem oficial exige a `POSTGRES_PASSWORD` e
+recusa-se a arrancar sem ela. A `POSTGRES_USER` e a `POSTGRES_DB` são opcionais. Todas só são usadas
+quando a pasta de dados está vazia: nos arranques seguintes, o log diz `Database directory appears to
+contain a database; Skipping initialization`, por isso mudar a variável da password não muda a password
+de uma base de dados existente. As passwords passadas com `-e` também ficam visíveis no `docker inspect` e
+no histórico da shell, o que resolvi na etapa do Compose.
+
+**Sem porto publicado.** O PostgreSQL continua a escutar no 5432 dentro do contentor (o `docker ps` mostra
+`5432/tcp` sem mapeamento para o host). O `-p` só reencaminha um porto do host para o contentor. Nada fora
+do Docker precisa de chegar à base de dados: o Tomcat vai ligar-se a partir de outro contentor na mesma
+rede Docker, e eu posso usar o `docker exec` para correr o `psql` dentro do contentor. Não publicar o porto
+mantém-no fora da minha rede.
+
+**O primeiro arranque acontece duas vezes.** O entrypoint corre o `initdb` para criar a pasta de dados em
+`/var/lib/postgresql/data`, arranca um servidor temporário que só escuta no socket Unix para criar a base
+de dados e correr os scripts que existirem em `/docker-entrypoint-initdb.d/`, desliga-o e depois arranca o
+servidor definitivo como PID 1. A linha `database system is ready to accept connections` aparece duas
+vezes, e só a segunda significa que a base de dados aceita ligações de rede. Os healthchecks devem usar o
+`pg_isready` em vez de procurar texto nos logs.
+
+**As ligações locais usam autenticação trust.** O `initdb` avisa que as ligações locais (pelo socket Unix
+dentro do contentor) são de confiança, e é por isso que o `psql` não pediu password. As ligações TCP, que
+a aplicação vai usar, exigem password.
+
+**Volumes anónimos.** Depois de recriar o contentor, o `docker volume ls` mostrou três volumes que eu nunca
+tinha criado. O `docker image inspect postgres:17-alpine` mostrou porquê: a imagem declara
+`"Volumes": {"/var/lib/postgresql/data": {}}`, por isso o Docker cria um volume anónimo para cada contentor
+novo. O `docker rm` não apaga volumes anónimos, por isso a minha tabela não tinha sido destruída: estava
+num volume órfão com um nome aleatório, de que o contentor novo não sabia nada. Isso desperdiça espaço em
+disco (o `docker volume prune` recuperou 97 MB de três bases de dados quase vazias) e torna os dados
+difíceis de encontrar.
+
+**Volumes com nome.** Com `-v pgdata:/var/lib/postgresql/data`, os dados vivem num volume que existe
+independentemente de qualquer contentor, por isso um contentor novo monta os mesmos dados. A sintaxe é a
+mesma do bind mount: um caminho (`/...` ou `~/...`) significa um bind mount para uma pasta escolhida por
+mim, e um nome simples significa um volume gerido pelo Docker em `/var/lib/docker/volumes`. As imagens
+contêm software e configuração que não mudam durante a execução; os volumes contêm dados que mudam e têm
+de sobreviver ao contentor. O schema da base de dados pode ser criado por scripts de inicialização, mas os
+dados em si pertencem a um volume. O `docker volume prune` só remove volumes anónimos, por isso o `pgdata`
+estava seguro.
+
+**Encerramento limpo e o WAL.** O `docker stop` envia `SIGTERM`, o PostgreSQL desliga-se de forma limpa e
+o arranque seguinte regista `database system was shut down at ...`. Depois de uma paragem brusca
+(`SIGKILL`, falta de energia), registaria `database system was interrupted` e repetiria o Write-Ahead Log,
+onde cada alteração é registada antes de ser aplicada aos ficheiros de dados. É assim que uma transação
+confirmada sobrevive a uma falha. As entradas periódicas `checkpoint starting: time` (de 5 em 5 minutos,
+por defeito) escrevem em disco as páginas alteradas, para que o WAL mais antigo deixe de ser necessário
+para a recuperação.
+
+### Resolução de problemas
+
+**O contentor terminou logo.** A minha primeira tentativa usou `-e POSTGRES_DB:dbapp -e POSTGRES_PASSWORD:dbpass`,
+com `:` em vez de `=`. Sem `=`, `-e NOME` significa "copia esta variável da minha shell", e não existia
+nenhuma variável com esse nome, por isso nada foi passado. O contentor parou com `Exited (1)` e o
+`docker logs db` mostrou `superuser password is not specified`. Um contentor que falha não é removido
+automaticamente, por isso o nome `db` continuou ocupado até eu correr `docker rm db`.
+
+**O `psql` parecia preso.** O prompt mudou de `dbapp=#` para `dbapp-#` quando me esqueci do `;`. Os
+comandos SQL terminam com ponto e vírgula; o `-` no prompt significa que o `psql` está à espera do resto
+do comando.
+
+## Etapa 3: Descrever os serviços com Docker Compose
+
+Depois de correr cada camada à mão, passei os dois contentores para um único `docker-compose.yml`. Cada
+opção do `docker run` tem um equivalente direto no ficheiro: o nome do contentor passa a nome do serviço,
+o `-e` passa a `environment`, o `-v` passa a `volumes` e o `-p` passa a `ports`.
+
+### O que fiz
+
+1. Escrevi um `docker-compose.yml` com um serviço `db` (PostgreSQL 17 com o volume `pgdata`) e
+   verifiquei-o com `docker compose config`.
+2. Passei as credenciais da base de dados para um ficheiro `.env`. Criei o `.gitignore` com o `.env`
+   antes de criar o próprio ficheiro, para nunca haver um momento em que o Git o pudesse apanhar, e
+   confirmei com `git check-ignore -v .env`.
+3. Recriei a base de dados para usar a password nova e testei a autenticação pela rede.
+4. Acrescentei um serviço `web` com o Nginx, a servir a pasta `nginx/html` do repositório através de um
+   bind mount só de leitura e a publicar o porto 8080.
+5. Verifiquei, a partir do contentor `web`, que o serviço `db` é acessível pelo nome.
+
+### O que aprendi
+
+**O YAML é rigoroso com os espaços.** Uma chave e o seu valor separam-se com dois pontos seguidos de um
+espaço (`image: postgres:17-alpine`); sem o espaço, a linha inteira é lida como um único texto. Uns dois
+pontos dentro de um valor, como em `postgres:17-alpine` ou `pgdata:/var/lib/postgresql/data`, não têm
+problema, porque não têm espaço a seguir. As listas usam `- ` em linhas separadas, e é por isso que
+`volumes: pgdata:/...` numa só linha falhou com `services.db.volumes must be a array`. As variáveis de
+ambiente podem ser escritas como lista (`- NOME=valor`) ou como mapa (`NOME: valor`), mas não misturando
+as duas. Uma chave não pode aparecer duas vezes no mesmo nível, e a indentação deve usar dois espaços por
+nível e nunca tabs. Os mapeamentos de portos ficam entre aspas porque o YAML 1.1 pode ler valores como
+`22:22` como números em base 60.
+
+**O `docker compose config` mostra o que o Compose realmente percebeu.** Também revelou o que o Compose
+acrescenta por conta própria:
+
+- um nome de projeto tirado da pasta, `3tier-web-infra`, usado como prefixo em tudo o que cria, para que
+  dois projetos com um serviço `db` não entrem em conflito;
+- uma rede `default` para o projeto;
+- nomes completos como `3tier-web-infra_pgdata` para os volumes e `3tier-web-infra-db-1` para os
+  contentores. O número no fim existe porque um serviço pode ser escalado para várias réplicas.
+
+Como o nome do volume mudou, a base de dados do Compose começou vazia, e o contentor manual antigo e o
+seu volume `pgdata` puderam ser removidos.
+
+**Volumes com nome vs. bind mounts no Compose.** Só os volumes com nome são declarados na chave `volumes:`
+de topo, porque é o Docker que os cria e gere. Um bind mount aponta para uma pasta que já existe. Um
+caminho relativo tem de começar por `./`, senão o Compose trata-o como o nome de um volume, e é resolvido
+a partir da pasta do ficheiro do Compose. Isso torna o repositório autossuficiente: a minha primeira
+versão apontava para `~/Projetos/nginx_teste`, que só existe na minha máquina, por isso quem clonasse o
+repositório ficava com uma pasta vazia, do root, no lugar dela. A base de dados usa um volume porque os
+seus dados são escritos durante a execução e não pertencem ao Git; o Nginx usa um bind mount porque as
+páginas são ficheiros meus, versionados no repositório e apenas lidos pelo contentor.
+
+**Manter os segredos fora do repositório.** O Compose lê o `.env` da pasta do projeto e substitui
+`${NOME}` no ficheiro. As chavetas deixam claro onde acaba o nome da variável.
+`${POSTGRES_PASSWORD:?Password not set in .env}` torna a variável obrigatória: se faltar ou estiver vazia,
+o Compose recusa-se a arrancar e mostra a minha mensagem, em vez de passar um valor vazio que o PostgreSQL
+rejeitaria com um erro menos útil. O `docker compose config` mostra os valores substituídos, incluindo a
+password; o `--quiet` só valida o ficheiro e o `--no-interpolate` mostra-o sem substituição.
+
+**Mudar a password exige um volume novo.** A `POSTGRES_PASSWORD` só é aplicada quando a pasta de dados está
+vazia, por isso, depois de mudar para uma password nova no `.env`, a base de dados existente continuava
+com a antiga. Como não tinha dados, corri `docker compose down -v`. O `down` simples remove os contentores
+e as redes, mas mantém os volumes; o `-v` apaga também os volumes e todos os seus dados, que é exatamente
+o que não se quer numa base de dados real.
+
+**O `pg_hba.conf` decide quem precisa de password.** Esperava que o `psql -h localhost` pedisse password,
+mas não pediu. As regras do `pg_hba.conf` são avaliadas de cima para baixo e vale a primeira que
+corresponder. A imagem confia no socket Unix e também nas ligações TCP a partir de `127.0.0.1` e `::1`; só
+a última regra, `host all all all scram-sha-256`, exige password. Ligar ao endereço de rede do próprio
+contentor (`psql -h $(hostname -i)`, que era `172.18.0.2`) correspondeu a essa última regra: uma password
+errada foi rejeitada e a do `.env` foi aceite. É este o caminho que a aplicação vai usar.
+
+**O Compose é declarativo.** Quando acrescentei o serviço `web` e voltei a correr `docker compose up -d`, só
+o contentor novo foi criado; o `db` continuou a correr sem ser tocado. O Compose compara o estado desejado
+no ficheiro com o que está a correr e só altera o que for diferente.
+
+**Descoberta de serviços através do DNS do Docker.** A partir do contentor `web`, o `ping db` e o
+`nslookup db` resolveram a base de dados para `172.18.0.2`. A resposta veio de `127.0.0.11`, um servidor
+DNS que o Docker disponibiliza dentro de cada contentor em redes criadas pelo utilizador. Responde pelos
+nomes dos serviços e reencaminha tudo o resto para o resolver do host. É um endereço de loopback e não
+privado: `127.0.0.0/8` nunca sai da máquina (aqui, do contentor), enquanto `10.0.0.0/8`, `172.16.0.0/12` e
+`192.168.0.0/16` são as gamas privadas usadas pelas redes locais, incluindo as do próprio Docker
+(`172.18.0.0/16` para este projeto e `172.17.0.0/16` para a bridge por defeito). A rede bridge por defeito
+do Docker não oferece esta resolução de nomes, o que é uma das razões para deixar o Compose criar uma rede
+por projeto.
+
+## Etapa 4: Empacotar a aplicação Java e corrê-la no Tomcat
+
+A minha formação é em C e Assembly, não em Java, por isso o código da aplicação (`app/pom.xml` e um
+servlet mínimo) foi escrito com a ajuda de um assistente de IA. A minha parte foi perceber como uma
+aplicação web Java é compilada e instalada, escrever o Dockerfile e acrescentar o serviço ao Compose.
+
+### O que fiz
+
+1. Escrevi o `app/Dockerfile` como um build multi-stage:
+
+   ```dockerfile
+   FROM maven:3.9-eclipse-temurin-21 AS build
+   WORKDIR /build
+   COPY pom.xml .
+   COPY src ./src
+   RUN mvn package
+   FROM tomcat:11.0-jre21-temurin
+   COPY --from=build /build/target/app.war /usr/local/tomcat/webapps/ROOT.war
+   ```
+
+2. Fiz o build só da primeira etapa e verifiquei o resultado com
+   `docker run --rm app:build ls -la /build/target`.
+3. Fiz o build da imagem completa e testei-a sozinha com `docker run --rm -p 8081:8080 app:dev`, usando o
+   8081 no host porque o Nginx já ocupa o 8080.
+4. Acrescentei um serviço `app` ao Compose com `build: ./app` e sem portos publicados, e testei-o a partir
+   do contentor do Nginx com `docker compose exec web wget -qO- http://app:8080/hello`.
+
+### O que aprendi
+
+**Como uma aplicação web Java se compara com o que conheço de C.** O `javac` compila os ficheiros `.java`
+em ficheiros `.class`, que são bytecode para a JVM e não código máquina, por isso o mesmo ficheiro corre
+em qualquer plataforma com uma JVM. Um `.jar` agrupa classes como uma biblioteca, e um `.war` (web
+archive) é um ZIP com toda a aplicação web, numa estrutura que o Tomcat conhece (`WEB-INF/classes/...`).
+O Maven faz o papel do `make` e de um gestor de pacotes: o `pom.xml` descreve o build e o Maven descarrega
+as dependências. Um servlet não tem `main()`. O Tomcat é um servidor HTTP escrito em Java que carrega as
+classes do `.war`, de forma parecida com um programa em C que carrega um plugin com `dlopen()`, e chama o
+`doGet()` do servlet como um callback para cada pedido.
+
+**Dependências `provided`.** A API dos servlets é precisa para compilar, mas o Tomcat já a traz, por isso o
+Maven deixa-a fora do `.war`, da mesma forma que se compila contra os headers da libc sem distribuir a
+libc. É por isso que o `app.war` inteiro tem menos de 3 KB.
+
+**Os builds multi-stage deixam as ferramentas de compilação fora da imagem final.** A primeira etapa tem o
+JDK completo (compilador e ferramentas), o Maven, as dependências que o Maven descarregou para `~/.m2`, o
+código-fonte e o resultado intermédio do build. Cada `FROM` começa uma imagem nova do zero, e só passa
+para a seguinte o que for copiado explicitamente com `COPY --from=build`, aqui apenas o `.war`. A imagem
+final só tem o JRE (o runtime, sem o compilador), o Tomcat e a aplicação, por isso é muito mais pequena e
+tem menos software que possa ter vulnerabilidades. É a mesma ideia de compilar um programa em C numa
+máquina de build e distribuir só o binário. O `--from=build` refere-se à etapa com o nome dado em
+`AS build`, e não a uma tag de imagem; só a última etapa recebe a tag passada com `-t`, e as etapas
+anteriores ficam na cache de build.
+
+**Cache de build e ordem das camadas.** O segundo build demorou 1 segundo em vez de 105, com todos os
+passos marcados como `CACHED`. Cada instrução gera uma camada, e o Docker reutiliza-a quando a instrução
+e os seus dados de entrada (no `COPY`, o checksum dos ficheiros) não mudaram. Quando um passo muda, todos
+os seguintes são refeitos. Com o meu Dockerfile atual, alterar uma única linha de Java invalida o
+`COPY src`, por isso o `mvn package` volta a correr e descarrega outra vez todas as dependências. Copiar
+primeiro o `pom.xml` e correr `mvn dependency:go-offline` antes de copiar o `src` manteria as dependências
+em cache até o `pom.xml` mudar. A regra geral é pôr o que muda pouco antes do que muda muito. O Compose
+usa a mesma cache do BuildKit, por isso o `docker compose up --build` também ficou todo em cache.
+
+**As imagens têm um comando por defeito.** Correr `docker run app:build` sem comando arrancou o `mvn` sem
+argumentos, que falhou com `No goals have been specified`, porque a imagem herda o `CMD` da imagem base do
+Maven. Tudo o que vier depois do nome da imagem substitui esse comando. A imagem final herda o
+`catalina.sh run` da imagem do Tomcat, por isso não precisa de um `CMD` próprio. O `--rm` remove o
+contentor assim que ele termina, o que é prático para comandos pontuais.
+
+**Context paths.** O Tomcat usa o nome do ficheiro em `webapps/` como caminho no URL: o `app.war` é servido
+em `/app/` e o `ROOT.war` em `/`. Testei os dois: com o `ROOT.war`, o `/hello` devolveu 200 e o
+`/app/hello` devolveu 404. A localização da pasta `webapps/` vem da `CATALINA_HOME` da imagem, que é
+`/usr/local/tomcat`.
+
+**Ler o log de arranque do Tomcat.** O log mostra o arranque do connector HTTP (`http-nio-8080`), a
+instalação do `ROOT.war` e o tempo total de arranque, que foi inferior a um segundo.
+
+**A página de 404 revela a versão do servidor.** A página de erro por defeito do Tomcat termina com
+`Apache Tomcat/11.0.30`, o que diz a um atacante exatamente que vulnerabilidades procurar. É o mesmo
+problema que o `server_tokens off` resolve no Nginx, e vou tratar dele na etapa de hardening.
+
+**A camada da aplicação fica privada.** No Compose, o serviço `app` não tem a entrada `ports:`, por isso o
+`docker compose ps` mostra `8080/tcp` sem mapeamento para o host e o serviço não é acessível a partir da
+minha máquina. O Nginx chega-lhe como `app:8080` através do DNS do Docker, que é como vai reencaminhar os
+pedidos quando passar a ser o reverse proxy.
+
+### Resolução de problemas
+
+**O `docker build` exige 1 argumento.** Esqueci-me do `.` no fim, o build context. É a pasta cujos
+ficheiros o `COPY` pode usar, e o erro vem do `docker buildx build` porque o `docker build` corre sobre o
+BuildKit.
+
+**O `COPY scr ./src` falhou.** Um erro de escrita no caminho de origem. Ao contrário do `-v` com uma pasta
+do host inexistente, o `COPY` falha logo quando a origem não existe, que é o comportamento que eu quero.
+
+**Nenhuma pasta `target/` na minha máquina.** Correr `ls` em `app/` não mostrava nenhum resultado do
+build, porque o build aconteceu dentro da imagem. Para o ver, tive de correr o `ls` num contentor criado a
+partir da imagem.
+
+## Etapa 5: Ligar a aplicação ao PostgreSQL
+
+O objetivo desta etapa foi pôr a aplicação a ler e escrever dados na base de dados, com todos os detalhes
+da ligação tratados como configuração de infraestrutura e não no código.
+
+Tal como na etapa 4, o código Java (`NotesServlet`, `HealthServlet` e a dependência extra no `pom.xml`)
+foi escrito com a ajuda de um assistente de IA. Eu escrevi o script de inicialização da base de dados e a
+configuração do driver no Dockerfile, e escrevi a configuração do pool de ligações do Tomcat com
+orientação. As linhas `CATALINA_OPTS` e `COPY` dessa configuração no Dockerfile, e o bloco `environment`
+do serviço `app`, foram acrescentados pelo assistente a meu pedido, depois de me explicar o que faz cada
+linha.
+
+### O que fiz
+
+1. Criei o `db/init/01-schema.sql`, que cria a tabela `notes` e insere duas linhas, e montei a pasta
+   `./db/init` só de leitura em `/docker-entrypoint-initdb.d` no serviço `db`. Depois recriei a base de
+   dados com `docker compose down -v` para o script correr.
+2. Acrescentei o driver JDBC do PostgreSQL à imagem do Tomcat: o `mvn dependency:copy` descarrega o
+   `org.postgresql:postgresql:42.7.15` na etapa de build, e o driver é copiado para `/usr/local/tomcat/lib/`.
+3. Escrevi o `app/tomcat/ROOT.xml`, que define um pool de ligações chamado `jdbc/appdb` com marcadores
+   `${...}` em vez de valores reais, e copiei-o para `/usr/local/tomcat/conf/Catalina/localhost/`.
+4. Ativei a substituição de variáveis de ambiente no Tomcat através do `CATALINA_OPTS` e passei
+   `DB_HOST`, `DB_NAME`, `DB_USER` e `DB_PASSWORD` ao serviço `app` a partir do mesmo ficheiro `.env` que a
+   base de dados usa.
+5. Testei a leitura, a escrita e a recuperação de uma falha da base de dados.
+
+### O que aprendi
+
+**Um pool de ligações gerido pelo Tomcat.** Abrir uma ligação a uma base de dados é caro (idas e voltas
+pela rede e autenticação), por isso um pool mantém algumas ligações abertas e empresta-as. A aplicação
+pede o pool ao Tomcat pelo nome (`@Resource(name = "jdbc/appdb")`, uma pesquisa JNDI) e não sabe nada
+sobre onde está a base de dados nem como se autenticar. Quando o código "fecha" uma ligação do pool, ela é
+devolvida ao pool em vez de ser desligada. Tudo o que diz respeito à ligação (host, credenciais, tamanho
+do pool, driver) vive na configuração do Tomcat, o que faz disto um assunto de infraestrutura. O
+`maxTotal` limita o número de ligações abertas, o `maxIdle` o número de ligações em espera, e o
+`maxWaitMillis` quanto tempo um pedido espera por uma ligação livre antes de falhar.
+
+**Inicializar o schema automaticamente.** O entrypoint do PostgreSQL corre os ficheiros `.sql` de
+`/docker-entrypoint-initdb.d` por ordem alfabética no primeiro arranque, e é por isso que o ficheiro se
+chama `01-schema.sql`. Tal como as variáveis `POSTGRES_*`, os scripts só correm quando o volume de dados
+está vazio: o log só passou de `ignoring /docker-entrypoint-initdb.d/*` para
+`running /docker-entrypoint-initdb.d/01-schema.sql` depois do `down -v`. Quem clonar o repositório fica
+agora com a tabela sem correr nada à mão. Acrescentei `NOT NULL` à coluna `text` para que seja a base de
+dados, e não só a aplicação, a impor a regra.
+
+**Onde fica o driver JDBC.** O driver JDBC é a biblioteca que fala o protocolo de rede do PostgreSQL, o
+equivalente à `libpq` em C. Como o pool é criado pelo Tomcat e não pela aplicação, o driver tem de estar
+na pasta `lib/` do próprio Tomcat; dentro do `.war`, o Tomcat não o veria. Fixei a versão e consultei a
+informação sobre vulnerabilidades no Maven Central antes de a escolher. O passo `dependency:copy` fica
+antes do `COPY src` para que o driver se mantenha em cache quando só muda o código.
+
+**A ordem das camadas na etapa final.** A segunda etapa vai do que muda menos para o que muda mais: a
+definição do `CATALINA_OPTS`, o driver, a configuração do pool e, por fim, o `.war`, que muda a cada
+alteração do código.
+
+**Manter as credenciais fora do ficheiro de configuração.** O `ROOT.xml` só contém marcadores como
+`${DB_PASSWORD}`, por isso pode entrar num commit. Por defeito, o Tomcat não lê variáveis de ambiente nos
+seus ficheiros XML; a opção da JVM
+`-Dorg.apache.tomcat.util.digester.PROPERTY_SOURCE=org.apache.tomcat.util.digester.EnvironmentPropertySource`,
+definida através do `CATALINA_OPTS` na imagem, ativa essa substituição. A password está escrita num único
+sítio e percorre a stack:
+
+```
+.env -> docker-compose.yml -> DB_PASSWORD no contentor app -> ROOT.xml -> pool de ligações -> PostgreSQL
+```
+
+**Há vários "nomes" envolvidos.** `app` é o serviço do Compose e o ficheiro que o Maven gera. `ROOT` é o
+nome da aplicação para o Tomcat, porque o ficheiro é instalado como `ROOT.war`, e é por isso que o seu
+ficheiro de configuração tem de se chamar `ROOT.xml`. `jdbc/appdb` é o nome do pool, e tem de coincidir
+entre o `Resource` no `ROOT.xml` e o `@Resource` no código.
+
+**Ler um stack trace de Java.** Funciona como um backtrace no `gdb`: as linhas `at ...` são a pilha de
+chamadas, com a chamada mais profunda em cima, e o `Caused by:` no fim é a causa original, por isso é por
+aí que se começa. A única linha do meu próprio código era `NotesServlet.doGet(NotesServlet.java:46)`, a
+chamada ao `getConnection()`. Seguir os erros passo a passo mostrou a configuração a ganhar forma:
+
+| Fase                              | Causa original no log                       |
+|-----------------------------------|---------------------------------------------|
+| Sem driver nem configuração       | `java.sql.SQLException: No suitable driver` |
+| Driver acrescentado, sem configuração | `java.lang.NullPointerException: url`   |
+| Driver e configuração             | nenhuma: o `/health` devolveu `OK`          |
+
+O primeiro erro não foi o que eu esperava. Antes de eu configurar fosse o que fosse, o Tomcat viu a
+anotação `@Resource` e criou sozinho um pool vazio, sem URL e sem driver, por isso a falha veio do pool e
+não de um recurso inexistente.
+
+**Falhar em segurança e recuperar.** Quando a base de dados não está acessível, a aplicação regista o erro
+completo e devolve um 503 simples, sem detalhes internos. Com a base de dados parada, o `/health` devolveu
+503; depois de `docker compose start db`, voltou a devolver `OK` sem reiniciar o Tomcat, porque o pool
+descarta as ligações mortas e abre ligações novas. É a diferença entre a ordem de arranque, que o
+`depends_on` consegue tratar, e a disponibilidade, que a própria aplicação tem de tratar. Parar e arrancar
+o contentor da base de dados também manteve os dados, porque eles vivem no volume.
+
+### Resolução de problemas
+
+**Erros na primeira versão da inicialização.** O meu primeiro `01-schema.sql` só tinha `CREATE TABLE notes`,
+sem colunas nem o `;` final, e eu tinha montado o `./db/init` no serviço `web` em vez do `db`. Só o
+entrypoint do PostgreSQL lê essa pasta, por isso o mount pertence ao serviço da base de dados.
+
+**Um `=` a mais no `ROOT.xml`.** Deixei um `=` solto depois de `name="jdbc/appdb"`, o que teria tornado o
+XML inválido e impedido o Tomcat de carregar o pool. Os atributos escrevem-se como `nome="valor"`.
+
+**Erros de escrita nos comandos.** Correr `wget` sem argumentos mostrou a ajuda do BusyBox, e um
+`wgetdocker` mal escrito falhou com `executable file not found in $PATH`, porque o `docker compose exec`
+tenta correr o nome indicado como um programa dentro do contentor.
+
+## Etapa 6: Colocar o Nginx à frente do Tomcat como reverse proxy
+
+O objetivo desta etapa foi tornar o Nginx o único ponto de entrada: serve ele próprio o conteúdo estático
+e reencaminha os pedidos dinâmicos para o Tomcat, sem que o Tomcat deixe de saber quem é o cliente real.
+
+Escrevi a primeira versão da configuração do Nginx (`server`, `listen`, um `location /` com `proxy_pass`)
+e as linhas `proxy_set_header`. A meu pedido, o assistente de IA acrescentou o bloco `location = /` para a
+página estática e a `RemoteIpValve` no `ROOT.xml`, depois de explicar como funciona cada um, e alargou o
+endpoint Java `/hello` para mostrar o endereço do cliente. Também escreveu a página inicial
+(`nginx/html/index.html`).
+
+### O que fiz
+
+1. Analisei o `/etc/nginx/conf.d/default.conf` por defeito da imagem para perceber o `server`, o `listen`,
+   o `location`, o `root`, o `index` e o `error_page`.
+2. Escrevi o `nginx/conf.d/default.conf` e montei-o só de leitura por cima do ficheiro por defeito, no
+   serviço `web`.
+3. Pus o Nginx a servir o `index.html` estático em `/` e a reencaminhar tudo o resto para `app:8080`.
+4. Acrescentei os cabeçalhos de proxy habituais, para o Tomcat receber o host, o endereço do cliente e o
+   protocolo originais.
+5. Configurei a `RemoteIpValve` do Tomcat para confiar nesses cabeçalhos quando vêm do proxy.
+
+A configuração final:
+
+```nginx
+server {
+    listen 80;
+
+    location = / {
+        root /usr/share/nginx/html;
+        try_files /index.html =404;
+    }
+
+    location / {
+        proxy_pass http://app:8080;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+### O que aprendi
+
+**A configuração do Nginx é feita de contextos encaixados.** Cada diretiva termina com `;` e só é válida
+em certos blocos. O `proxy_pass` pertence a um `location`, porque o Nginx precisa de saber a que caminhos
+se aplica; pô-lo diretamente no `server` impediu o Nginx de arrancar com
+`[emerg] "proxy_pass" directive is not allowed here`. O `nginx -t` verifica a configuração antes de ser
+usada, por isso corro-o depois de cada alteração.
+
+**Como o Nginx associa um pedido a um ficheiro.** O `root` é juntado ao caminho do pedido, por isso
+`/images/logo.png` passa a `/usr/share/nginx/html/images/logo.png`. O `index` só se aplica quando o pedido
+é para uma pasta, e funciona através de um redirecionamento interno: `/` passa a `/index.html`, que volta
+a ser comparado com os `location`.
+
+**Escolher um `location`.** Uma correspondência exata (`location = /`) ganha sempre a uma correspondência
+por prefixo (`location /`), seja qual for a ordem no ficheiro. Isso permite que o `/` seja servido pelo
+Nginx enquanto o `/notes`, o `/health` e tudo o resto vão para o Tomcat. Dentro do `location = /` usei
+`try_files /index.html =404` em vez de `index`: o redirecionamento interno do `index` produziria
+`/index.html`, que corresponde ao `location /` e seria enviado para o Tomcat. O `try_files` serve o ficheiro
+diretamente. As respostas mostram quem respondeu: a página estática tem um cabeçalho `Last-Modified`, que
+o Nginx acrescenta quando serve um ficheiro do disco.
+
+**O `proxy_pass` usa o DNS do Docker.** `http://app:8080` é o nome do serviço no Compose e o porto do
+Tomcat dentro da rede. Há dois "8080" diferentes envolvidos: o porto do host publicado com
+`ports: "8080:80"`, que leva ao porto 80 do Nginx, e o porto 8080 do próprio Tomcat dentro da rede. Só
+partilham o número por coincidência. O `curl localhost:80` falhou porque não há nada publicado no porto 80
+do host.
+
+**Verificar o que está realmente exposto.** O `ss -tulpn` no host mostrou que o único porto aberto pelo
+Docker era o 8080, ocupado pelo `docker-proxy`, o processo que reencaminha o tráfego do host para o
+contentor. Não aparece nem o 8080 do Tomcat nem o 5432 do PostgreSQL, por isso não são acessíveis a partir
+da minha rede.
+
+**Revelação de versões.** Um pedido a `/`, antes de o Nginx o servir, devolveu a página de 404 do Tomcat
+com `Apache Tomcat/11.0.30` no corpo e `Server: nginx/1.27.5` nos cabeçalhos, revelando a versão exata das
+duas camadas numa única resposta. Ambas vão ser escondidas na etapa de hardening.
+
+**Um reverse proxy esconde o cliente do backend.** O log de acesso do Tomcat e o
+`request.getRemoteAddr()` mostravam o endereço do contentor do Nginx em todos os pedidos, tal como o
+próprio Nginx tinha visto o gateway do Docker na etapa 1b. A solução tem duas metades:
+
+- O Nginx acrescenta cabeçalhos que descrevem o pedido original: `Host` (o host e o porto que o browser
+  pediu, em vez de `app:8080`), `X-Real-IP`, `X-Forwarded-For` (uma lista à qual cada proxy acrescenta o
+  endereço de onde recebeu o pedido, através de `$proxy_add_x_forwarded_for`) e `X-Forwarded-Proto`
+  (`http` ou `https`, o que vai ser importante quando o Nginx tratar do TLS).
+- A `RemoteIpValve` do Tomcat substitui o endereço do cliente e o protocolo pelos valores desses
+  cabeçalhos, mas só quando o pedido vem de um proxy de confiança. Por defeito, o `internalProxies` inclui
+  as gamas privadas, onde está a rede Docker. Um pedido vindo de qualquer outro sítio com um
+  `X-Forwarded-For` falsificado é ignorado; caso contrário, qualquer cliente podia fazer-se passar por
+  qualquer endereço.
+
+O endpoint `/hello` mostrou cada fase:
+
+| Fase                          | IP do cliente visto pelo Tomcat | `X-Forwarded-For` |
+|-------------------------------|---------------------------------|-------------------|
+| Só o proxy                    | `172.18.0.2` (Nginx)            | `null`            |
+| Cabeçalhos acrescentados no Nginx | `172.18.0.2` (Nginx)        | `172.18.0.1`      |
+| `RemoteIpValve` acrescentada  | `172.18.0.1`                    | `172.18.0.1`      |
+
+`172.18.0.1` é o gateway da rede Docker, porque o `docker-proxy` faz NAT ao tráfego; num servidor real,
+seria o endereço público do cliente.
+
+**Os endereços IP dos contentores não são fixos.** Depois de reiniciar, o `172.18.0.2` pertencia ao
+contentor do Nginx, quando antes tinha sido o da base de dados: os contentores recebem endereços pela
+ordem em que arrancam. É por isso que todas as referências na configuração usam nomes de serviços e nunca
+endereços IP.
+
+### Resolução de problemas
+
+**Um `$` em falta.** Escrevi primeiro `proxy_set_header X-Real-IP remote_addr;`. Sem `$`, o Nginx envia o
+texto literal `remote_addr`, e o `nginx -t` não se queixa porque o valor é sintaticamente válido. Só
+testar o resultado revela este tipo de erro.
+
+**O script de IPv6 não conseguiu alterar a configuração.** Com o meu ficheiro montado só de leitura, o
+`10-listen-on-ipv6-by-default.sh` da imagem registou `can not modify /etc/nginx/conf.d/default.conf
+(read-only file system?)`. É apenas informativo: normalmente, o script edita o ficheiro por defeito para
+acrescentar um listener IPv6, e agora a configuração é inteiramente minha.
+
+**Tabs nos ficheiros de configuração.** Algumas linhas estavam indentadas com tabs e outras com espaços, o
+que fica alinhado num editor e desalinhado noutro, incluindo no GitHub. Ativar o `expandtab` no Neovim faz
+a tecla Tab inserir espaços.

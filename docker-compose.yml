@@ -8,18 +8,26 @@ services:
 
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+
 
   web:
     image: nginx:1.27-alpine
 
     volumes:
       - ./nginx/html:/usr/share/nginx/html:ro
-    
+
     ports:
       - "8080:80"
 
   app:
     build: ./app
+
+    environment:
+      DB_HOST: db
+      DB_NAME: ${POSTGRES_DB}
+      DB_USER: postgres
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?Password not set in .env}
 
 
 volumes:

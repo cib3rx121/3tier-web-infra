@@ -31,6 +31,17 @@
       <version>6.1.0</version>
       <scope>provided</scope>
     </dependency>
+
+    <!--
+      Jakarta Annotations, for @Resource (injection of the database connection pool).
+      Also provided by Tomcat at runtime.
+    -->
+    <dependency>
+      <groupId>jakarta.annotation</groupId>
+      <artifactId>jakarta.annotation-api</artifactId>
+      <version>3.0.0</version>
+      <scope>provided</scope>
+    </dependency>
   </dependencies>
 
   <build>

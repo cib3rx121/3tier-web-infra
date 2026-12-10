@@ -42,7 +42,7 @@ flowchart LR
 - [x] Run PostgreSQL in a container with a persistent volume
 - [x] Describe the services with Docker Compose
 - [x] Package the Java app and run it on Tomcat
-- [ ] Connect the app to PostgreSQL
+- [x] Connect the app to PostgreSQL
 - [ ] Put Nginx in front of Tomcat as a reverse proxy
 - [ ] Hardening: network isolation, health checks, non-root containers, least-privilege database user
 - [ ] CI pipeline with automated smoke tests
@@ -53,9 +53,10 @@ Docker Engine with the Compose plugin. Tested on Ubuntu 26.04 running under WSL2
 
 ## Running it
 
-At this stage the three tiers run side by side but are not wired together yet: Nginx serves a static
-page, Tomcat runs a minimal Java servlet, and PostgreSQL stores its data in a persistent volume.
-Connecting the application to the database and putting Nginx in front of Tomcat are the next steps.
+At this stage the application tier is connected to the database: Tomcat runs a small Java application
+that reads and writes notes in PostgreSQL through a connection pool, and the database schema is created
+automatically on first start. Nginx still serves a static page; putting it in front of Tomcat as a
+reverse proxy is the next step.
 
 Credentials are not stored in the repository. Copy the example file and set your own password:
 
@@ -78,8 +79,17 @@ Tomcat does not publish any port to the host. To reach it, go through the Docker
 Nginx container:
 
 ```
-docker compose exec web wget -qO- http://app:8080/hello
+docker compose exec web wget -qO- http://app:8080/health
+docker compose exec web wget -qO- http://app:8080/notes
+docker compose exec web wget -qO- --post-data "text=My note" http://app:8080/notes
 ```
+
+| Endpoint      | Method | Description                                                   |
+|---------------|--------|---------------------------------------------------------------|
+| `/health`     | GET    | `OK` (200) if the database is reachable, 503 otherwise        |
+| `/notes`      | GET    | Lists the notes stored in PostgreSQL                          |
+| `/notes`      | POST   | Adds a note from the `text` parameter (at most 100 characters) |
+| `/hello`      | GET    | Minimal check that Tomcat is serving the application          |
 
 `docker compose down` stops and removes the containers but keeps the database volume.
 `docker compose down -v` also deletes the volume, and with it all the data.

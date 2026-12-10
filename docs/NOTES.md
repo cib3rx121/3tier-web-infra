@@ -466,3 +466,108 @@ fails immediately when the source does not exist, which is the behaviour I want.
 
 **No `target/` folder on my machine.** Running `ls` in `app/` showed no build output, because the build
 happened inside the image. To inspect it I had to run `ls` in a container created from the image.
+
+## Step 5: Connecting the application to PostgreSQL
+
+The goal of this step was to have the application read and write data in the database, with all the
+connection details handled as infrastructure configuration rather than in the code.
+
+As in step 4, the Java code (`NotesServlet`, `HealthServlet` and the extra dependency in `pom.xml`) was
+written with the help of an AI assistant. I wrote the database init script and the driver setup in the
+Dockerfile, and wrote the Tomcat connection pool configuration with guidance. The `CATALINA_OPTS` and
+`COPY` lines for that configuration in the Dockerfile, and the `environment` block of the `app` service,
+were added by the assistant at my request, after it explained what each line does.
+
+### What I did
+
+1. Created `db/init/01-schema.sql`, which creates the `notes` table and inserts two rows, and mounted
+   `./db/init` read-only at `/docker-entrypoint-initdb.d` in the `db` service. Then I recreated the
+   database with `docker compose down -v` so the script would run.
+2. Added the PostgreSQL JDBC driver to the Tomcat image: `mvn dependency:copy` downloads
+   `org.postgresql:postgresql:42.7.15` in the build stage, and it is copied into `/usr/local/tomcat/lib/`.
+3. Wrote `app/tomcat/ROOT.xml`, which defines a connection pool named `jdbc/appdb` with `${...}`
+   placeholders instead of real values, and copied it to `/usr/local/tomcat/conf/Catalina/localhost/`.
+4. Enabled environment variable substitution in Tomcat through `CATALINA_OPTS`, and passed
+   `DB_HOST`, `DB_NAME`, `DB_USER` and `DB_PASSWORD` to the `app` service from the same `.env` file the
+   database uses.
+5. Tested reading, writing and recovery from a database outage.
+
+### What I learned
+
+**A connection pool managed by Tomcat.** Opening a database connection is expensive (network round
+trips and authentication), so a pool keeps a few connections open and lends them out. The application
+asks Tomcat for the pool by name (`@Resource(name = "jdbc/appdb")`, a JNDI lookup) and knows nothing about
+where the database is or how to log in. When the code "closes" a pooled connection, it is returned to the
+pool rather than disconnected. Everything about the connection (host, credentials, pool size, driver)
+lives in Tomcat's configuration, which makes it an infrastructure concern. `maxTotal` caps the number of
+open connections, `maxIdle` the number kept waiting, and `maxWaitMillis` how long a request waits for a
+free connection before failing.
+
+**Initialising the schema automatically.** The PostgreSQL entrypoint runs the `.sql` files in
+`/docker-entrypoint-initdb.d` in alphabetical order on the first start, which is why the file is named
+`01-schema.sql`. Like the `POSTGRES_*` variables, the scripts only run when the data volume is empty:
+the log changed from `ignoring /docker-entrypoint-initdb.d/*` to
+`running /docker-entrypoint-initdb.d/01-schema.sql` only after `down -v`. Anyone who clones the
+repository now gets the table without running anything by hand. I added `NOT NULL` to the `text` column
+so the database enforces the rule as well as the application.
+
+**Where the JDBC driver goes.** The JDBC driver is the library that speaks PostgreSQL's network protocol,
+the equivalent of `libpq` in C. Because the pool is created by Tomcat, not by the application, the
+driver has to be in Tomcat's own `lib/` folder; inside the `.war` Tomcat would not see it. I pinned the
+version and checked the vulnerability information on Maven Central before choosing it. The
+`dependency:copy` step sits before `COPY src` so the driver stays cached when only the code changes.
+
+**Layer order in the final stage.** The second stage goes from what changes least to what changes most:
+the `CATALINA_OPTS` setting, the driver, the pool configuration, and finally the `.war`, which changes
+with every code edit.
+
+**Keeping credentials out of the configuration file.** `ROOT.xml` only contains placeholders such as
+`${DB_PASSWORD}`, so it can be committed. Tomcat does not read environment variables in its XML files by
+default; the JVM option
+`-Dorg.apache.tomcat.util.digester.PROPERTY_SOURCE=org.apache.tomcat.util.digester.EnvironmentPropertySource`,
+set through `CATALINA_OPTS` in the image, turns that on. The password is written in one place only and
+flows through the stack:
+
+```
+.env -> docker-compose.yml -> DB_PASSWORD in the app container -> ROOT.xml -> connection pool -> PostgreSQL
+```
+
+**There are several "names" involved.** `app` is the Compose service and the file Maven produces.
+`ROOT` is the application's name for Tomcat, because the file is deployed as `ROOT.war`, and that is why
+its configuration file must be called `ROOT.xml`. `jdbc/appdb` is the name of the pool, and it has to
+match between the `Resource` in `ROOT.xml` and the `@Resource` in the code.
+
+**Reading a Java stack trace.** It works like a backtrace in `gdb`: the `at ...` lines are the call stack,
+with the deepest call on top, and `Caused by:` at the bottom is the root cause, so that is where to start.
+The only line from my own code was `NotesServlet.doGet(NotesServlet.java:46)`, the call to
+`getConnection()`. Following the errors step by step showed the configuration taking shape:
+
+| Stage                         | Root cause in the log                     |
+|-------------------------------|-------------------------------------------|
+| No driver, no configuration   | `java.sql.SQLException: No suitable driver` |
+| Driver added, no configuration | `java.lang.NullPointerException: url`     |
+| Driver and configuration      | none: `/health` returned `OK`             |
+
+The first error was not what I expected. Before I configured anything, Tomcat saw the `@Resource`
+annotation and created an empty pool on its own, with no URL and no driver, so the failure came from the
+pool rather than from a missing resource.
+
+**Failing safely and recovering.** When the database is unreachable, the application logs the full error
+and returns a plain 503 without internal details. With the database stopped, `/health` returned 503; after
+`docker compose start db` it returned `OK` again without restarting Tomcat, because the pool discards dead
+connections and opens new ones. This is the difference between startup order, which `depends_on` can
+handle, and availability, which the application has to handle itself. Stopping and starting the database
+container also kept the data, since it lives in the volume.
+
+### Troubleshooting
+
+**Mistakes in the first version of the init setup.** My first `01-schema.sql` had only `CREATE TABLE notes`,
+without columns or the closing `;`, and I had mounted `./db/init` in the `web` service instead of `db`.
+Only the PostgreSQL entrypoint reads that folder, so the mount belongs to the database service.
+
+**A stray `=` in `ROOT.xml`.** I left an extra `=` after `name="jdbc/appdb"`, which would have made the XML
+invalid and stopped Tomcat from loading the pool. Attributes must be written as `name="value"`.
+
+**Typos in commands.** Running `wget` with no arguments printed BusyBox's help, and a mistyped
+`wgetdocker` failed with `executable file not found in $PATH`, because `docker compose exec` tries to run
+the given name as a program inside the container.

@@ -18,6 +18,9 @@ services:
     ports:
       - "8080:80"
 
+  app:
+    build: ./app
+
 
 volumes:
   pgdata:

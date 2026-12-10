@@ -288,3 +288,86 @@ automatically, so the name `db` was still taken until I ran `docker rm db`.
 
 **`psql` seemed to hang.** The prompt changed from `dbapp=#` to `dbapp-#` when I forgot the `;`.
 SQL statements end with a semicolon; `-` in the prompt means `psql` is waiting for the rest of the statement.
+
+## Step 3: Describing the services with Docker Compose
+
+After running each tier by hand, I moved both containers into a single `docker-compose.yml`. Every
+`docker run` option has a direct equivalent in the file: the container name becomes a service name,
+`-e` becomes `environment`, `-v` becomes `volumes` and `-p` becomes `ports`.
+
+### What I did
+
+1. Wrote a `docker-compose.yml` with a `db` service (PostgreSQL 17 with the named volume `pgdata`) and
+   checked it with `docker compose config`.
+2. Moved the database credentials into a `.env` file. I created `.gitignore` with `.env` in it before
+   creating the file itself, so there was never a moment when Git could pick it up, and confirmed it with
+   `git check-ignore -v .env`.
+3. Recreated the database so it would use the new password, and tested authentication over the network.
+4. Added a `web` service running Nginx, serving `nginx/html` from the repository through a read-only
+   bind mount and publishing port 8080.
+5. Checked from the `web` container that the `db` service can be reached by name.
+
+### What I learned
+
+**YAML is strict about whitespace.** A key and its value are separated by a colon followed by a space
+(`image: postgres:17-alpine`); without the space the whole line is read as a single string. A colon inside
+a value, as in `postgres:17-alpine` or `pgdata:/var/lib/postgresql/data`, is fine because no space
+follows it. Lists use `- ` on separate lines, which is why `volumes: pgdata:/...` on one line failed with
+`services.db.volumes must be a array`. Environment variables can be written either as a list
+(`- NAME=value`) or as a map (`NAME: value`), but not as a mix of both. A key cannot appear twice at the
+same level, and indentation should use two spaces per level and never tabs. Port mappings are quoted
+because YAML 1.1 can read values like `22:22` as base-60 numbers.
+
+**`docker compose config` shows what Compose actually understood.** It also revealed what Compose adds on
+its own:
+
+- a project name taken from the folder, `3tier-web-infra`, used as a prefix for everything it creates,
+  so two projects with a `db` service do not collide;
+- a `default` network for the project;
+- full names such as `3tier-web-infra_pgdata` for volumes and `3tier-web-infra-db-1` for containers.
+  The trailing number exists because a service can be scaled to several replicas.
+
+Because the volume name changed, the Compose database started empty, and the old manual container and
+its `pgdata` volume could be removed.
+
+**Named volumes vs. bind mounts in Compose.** Only named volumes are declared under the top-level
+`volumes:` key, because Docker creates and manages them. A bind mount points to a folder that already
+exists. A relative path must start with `./`, otherwise Compose treats it as the name of a volume, and it
+is resolved from the directory of the Compose file. That makes the repository self-contained: my first
+version pointed at `~/Projetos/nginx_teste`, which only exists on my machine, so anyone cloning the
+repository would have got an empty, root-owned folder in its place. The database uses a volume because
+its data is written at runtime and does not belong in Git; Nginx uses a bind mount because the pages are
+my files, versioned in the repository and only read by the container.
+
+**Keeping secrets out of the repository.** Compose reads `.env` from the project directory and
+substitutes `${NAME}` in the file. The braces make the end of the variable name unambiguous.
+`${POSTGRES_PASSWORD:?Password not set in .env}` makes the variable mandatory: if it is missing or empty,
+Compose refuses to start and prints my message instead of passing an empty value that PostgreSQL would
+reject with a less helpful error. `docker compose config` prints the substituted values, including the
+password; `--quiet` only validates the file and `--no-interpolate` shows it without substitution.
+
+**Changing the password needs a fresh volume.** `POSTGRES_PASSWORD` is only applied when the data
+directory is empty, so after moving to a new password in `.env` the existing database still had the old
+one. Since it held no data, I ran `docker compose down -v`. Plain `down` removes containers and networks
+but keeps volumes; `-v` also deletes the volumes and all their data, which is exactly what you do not
+want on a real database.
+
+**`pg_hba.conf` decides who needs a password.** I expected `psql -h localhost` to ask for a password, but it
+did not. The rules in `pg_hba.conf` are evaluated from top to bottom and the first match wins. The image
+trusts the Unix socket and also TCP connections from `127.0.0.1` and `::1`; only the final rule,
+`host all all all scram-sha-256`, requires a password. Connecting to the container's own network address
+(`psql -h $(hostname -i)`, which was `172.18.0.2`) matched that last rule: a wrong password was rejected
+and the one from `.env` was accepted. This is the path the application will use.
+
+**Compose is declarative.** When I added the `web` service and ran `docker compose up -d` again, only
+the new container was created; `db` kept running untouched. Compose compares the desired state in the
+file with what is running and only changes what differs.
+
+**Service discovery through Docker's DNS.** From the `web` container, `ping db` and `nslookup db`
+resolved the database to `172.18.0.2`. The answer came from `127.0.0.11`, a DNS server that Docker
+provides inside each container on user-defined networks. It answers for service names and forwards
+everything else to the host's resolver. It is a loopback address, not a private one: `127.0.0.0/8` never
+leaves the machine (here, the container), while `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16` are
+the private ranges used by local networks, including Docker's own (`172.18.0.0/16` for this project,
+`172.17.0.0/16` for the default bridge). Docker's default bridge network does not offer this name
+resolution, which is one reason to let Compose create a network per project.

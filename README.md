@@ -40,7 +40,7 @@ flowchart LR
 - [x] Install Docker Engine (CLI) on WSL2 / Ubuntu
 - [x] Run Nginx manually with `docker run`
 - [x] Run PostgreSQL in a container with a persistent volume
-- [ ] Describe the services with Docker Compose
+- [x] Describe the services with Docker Compose
 - [ ] Package the Java app and run it on Tomcat
 - [ ] Connect the app to PostgreSQL
 - [ ] Put Nginx in front of Tomcat as a reverse proxy
@@ -50,3 +50,26 @@ flowchart LR
 ## Requirements
 
 Docker Engine with the Compose plugin. Tested on Ubuntu 26.04 running under WSL2.
+
+## Running it
+
+At this stage the stack runs Nginx serving a static page and PostgreSQL with a persistent volume.
+The Java application tier comes next.
+
+Credentials are not stored in the repository. Create a `.env` file next to `docker-compose.yml`:
+
+```
+POSTGRES_DB=dbapp
+POSTGRES_PASSWORD=choose-a-password
+```
+
+Then start the stack:
+
+```
+docker compose up -d
+docker compose ps
+curl http://localhost:8080
+```
+
+`docker compose down` stops and removes the containers but keeps the database volume.
+`docker compose down -v` also deletes the volume, and with it all the data.

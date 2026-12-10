@@ -13,7 +13,8 @@ import java.net.InetAddress;
  *
  * Tomcat creates one instance of this class and calls doGet() for every
  * GET request to /hello. The response includes the container's hostname,
- * which makes it easy to see which container answered.
+ * which makes it easy to see which container answered, and the client
+ * address, which shows whether the reverse proxy headers are being used.
  */
 @WebServlet("/hello")
 public class HelloServlet extends HttpServlet {
@@ -23,5 +24,8 @@ public class HelloServlet extends HttpServlet {
         response.setContentType("text/plain;charset=UTF-8");
         response.getWriter().println("Hello from Tomcat");
         response.getWriter().println("Container: " + InetAddress.getLocalHost().getHostName());
+        // The client address as Tomcat sees it, and the header a reverse proxy may add.
+        response.getWriter().println("Client IP seen by Tomcat: " + request.getRemoteAddr());
+        response.getWriter().println("X-Forwarded-For header: " + request.getHeader("X-Forwarded-For"));
     }
 }

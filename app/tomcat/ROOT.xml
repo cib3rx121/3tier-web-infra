@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Context>
-  <Resource 	name="jdbc/appdb"
-            	auth="Container"
-		type="javax.sql.DataSource"
-        	driverClassName="org.postgresql.Driver"
-		url="jdbc:postgresql://${DB_HOST}:5432/${DB_NAME}"
-		username="${DB_USER}"
-		password="${DB_PASSWORD}"
-		maxTotal="10"
-		maxIdle="5"
-		maxWaitMillis="5000" />
+  <Resource name="jdbc/appdb"
+            auth="Container"
+            type="javax.sql.DataSource"
+            driverClassName="org.postgresql.Driver"
+            url="jdbc:postgresql://${DB_HOST}:5432/${DB_NAME}"
+            username="${DB_USER}"
+            password="${DB_PASSWORD}"
+            maxTotal="10"
+            maxIdle="5"
+            maxWaitMillis="5000" />
 </Context>

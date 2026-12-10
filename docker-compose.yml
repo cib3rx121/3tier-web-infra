@@ -9,5 +9,16 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
 
+  web:
+    image: nginx:1.27-alpine
+
+    volumes:
+      - ./nginx/html:/usr/share/nginx/html:ro
+    
+    ports:
+      - "8080:80"
+
+
 volumes:
   pgdata:
+

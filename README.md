@@ -56,12 +56,14 @@ Docker Engine with the Compose plugin. Tested on Ubuntu 26.04 running under WSL2
 At this stage the stack runs Nginx serving a static page and PostgreSQL with a persistent volume.
 The Java application tier comes next.
 
-Credentials are not stored in the repository. Create a `.env` file next to `docker-compose.yml`:
+Credentials are not stored in the repository. Copy the example file and set your own password:
 
 ```
-POSTGRES_DB=dbapp
-POSTGRES_PASSWORD=choose-a-password
+cp .env.example .env
 ```
+
+`.env` is listed in `.gitignore`, so it never gets committed. Compose refuses to start if
+`POSTGRES_PASSWORD` is missing.
 
 Then start the stack:
 

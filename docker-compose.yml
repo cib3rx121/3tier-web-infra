@@ -1,0 +1,13 @@
+services:
+  db:
+    image: postgres:17-alpine
+    
+    environment: 
+      POSTGRES_DB: ${POSTGRES_DB} 
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Password not set in .env}
+
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:

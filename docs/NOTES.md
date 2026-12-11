@@ -690,3 +690,67 @@ and now the configuration is entirely mine.
 **Tabs in configuration files.** Some lines were indented with tabs and others with spaces, which looks
 aligned in one editor and misaligned in another, including on GitHub. Setting `expandtab` in Neovim makes
 the Tab key insert spaces.
+
+## Step 7: Hardening
+
+The stack works, but several defaults are convenient rather than safe. This step tightens them one at a
+time, testing each change before moving on to the next.
+
+### Hiding server versions
+
+Steps 4 and 6 showed that a single error response revealed the exact version of both servers:
+`Server: nginx/1.27.5` in the headers and `Apache Tomcat/11.0.30` in the body. Knowing the exact
+version tells an attacker which published vulnerabilities to try, so neither should be visible.
+
+I added `server_tokens off;` to the Nginx configuration. At my request, the AI assistant extracted
+Tomcat's default `server.xml` from the image, added the `ErrorReportValve` and the `COPY` line in the
+Dockerfile, after explaining where the valve belongs and why. I rebuilt the stack and tested it.
+
+#### What I did
+
+1. Added `server_tokens off;` to the `server` block in `nginx/conf.d/default.conf`, right after `listen`.
+2. Copied the image's original configuration into the repository with
+   `docker run --rm tomcat:11.0-jre21-temurin cat /usr/local/tomcat/conf/server.xml > app/tomcat/server.xml`.
+3. Added an `ErrorReportValve` to the `<Host>` block of that file:
+
+   ```xml
+   <Valve className="org.apache.catalina.valves.ErrorReportValve"
+          showReport="false"
+          showServerInfo="false" />
+   ```
+
+4. Copied the file over the default one in the Dockerfile, as the first step of the final stage.
+5. Rebuilt with `docker compose up -d --build` and checked `curl -i http://localhost:8080/naoexiste`.
+
+#### What I learned
+
+**Directives are inherited.** In the `server` block, `server_tokens` applies to every `location` inside
+it: the static page and the responses proxied from Tomcat. Put inside a single `location`, it would have
+left the other one still advertising the version. With the directive off, the header becomes just
+`Server: nginx`, and Nginx's own error pages lose the version too.
+
+**Each tier leaks in its own way.** Tomcat 11 no longer sends a `Server` header, so the header in the
+responses was entirely Nginx's. Tomcat's version was in the body of its error pages, which are generated
+by the `ErrorReportValve`. `showServerInfo="false"` removes the name and version, and `showReport="false"`
+also removes the error description, leaving only the status code and its message. Hiding the version
+only in Nginx would not have been enough, because Nginx passes Tomcat's error pages through unchanged.
+
+**Where a valve goes depends on its scope.** The `RemoteIpValve` from step 6 lives in `ROOT.xml`,
+the application's context. The error report valve is configured on the `<Host>` in `server.xml`, so it
+covers every request to the host, including those that do not match any application.
+
+**Owning a copied configuration file.** To change one element I had to bring the whole `server.xml` into
+the repository. From now on that copy is mine: if a future Tomcat image changes its default `server.xml`,
+my copy will not get those changes. The image tag is pinned to `11.0`, which reduces the risk, but the
+file should be compared with the image's version when Tomcat is upgraded.
+
+**This is not real protection on its own.** Hiding versions only removes an easy hint. An attacker can
+still try the known vulnerabilities blindly, so the real defence is keeping the images up to date. It is
+still worth doing, because it costs nothing and makes automated scanning less effective.
+
+#### Worth knowing
+
+**Single-file bind mounts and editors.** I did not run into this, but it is a common trap. `default.conf` is mounted on its own, as a single file. Some
+editors save by writing a new file and renaming it over the old one, which gives it a new inode, while
+the container keeps seeing the old one. Restarting the container with `docker compose restart web`
+picks up the change in any case.

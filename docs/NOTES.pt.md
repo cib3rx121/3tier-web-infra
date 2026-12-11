@@ -713,3 +713,72 @@ acrescentar um listener IPv6, e agora a configuração é inteiramente minha.
 **Tabs nos ficheiros de configuração.** Algumas linhas estavam indentadas com tabs e outras com espaços, o
 que fica alinhado num editor e desalinhado noutro, incluindo no GitHub. Ativar o `expandtab` no Neovim faz
 a tecla Tab inserir espaços.
+
+## Etapa 7: Hardening
+
+A stack funciona, mas várias predefinições são cómodas e não seguras. Esta etapa aperta-as uma de cada
+vez, testando cada alteração antes de passar à seguinte.
+
+### Esconder as versões dos servidores
+
+As etapas 4 e 6 mostraram que uma única resposta de erro revelava a versão exata dos dois servidores:
+`Server: nginx/1.27.5` nos cabeçalhos e `Apache Tomcat/11.0.30` no corpo. Saber a versão exata diz a um
+atacante que vulnerabilidades conhecidas deve tentar, por isso nenhuma das duas deve ficar visível.
+
+Acrescentei o `server_tokens off;` à configuração do Nginx. A meu pedido, o assistente de IA tirou o
+`server.xml` por defeito do Tomcat da imagem e acrescentou a `ErrorReportValve` e a linha `COPY` no
+Dockerfile, depois de explicar onde fica a valve e porquê. Fui eu que reconstruí a stack e testei.
+
+#### O que fiz
+
+1. Acrescentei o `server_tokens off;` ao bloco `server` do `nginx/conf.d/default.conf`, logo a seguir ao
+   `listen`.
+2. Copiei a configuração original da imagem para o repositório com
+   `docker run --rm tomcat:11.0-jre21-temurin cat /usr/local/tomcat/conf/server.xml > app/tomcat/server.xml`.
+3. Acrescentei uma `ErrorReportValve` ao bloco `<Host>` desse ficheiro:
+
+   ```xml
+   <Valve className="org.apache.catalina.valves.ErrorReportValve"
+          showReport="false"
+          showServerInfo="false" />
+   ```
+
+4. No Dockerfile, copiei o ficheiro por cima do original, como primeiro passo da etapa final.
+5. Reconstruí com `docker compose up -d --build` e verifiquei com
+   `curl -i http://localhost:8080/naoexiste`.
+
+#### O que aprendi
+
+**As diretivas são herdadas.** No bloco `server`, o `server_tokens` aplica-se a todos os `location` lá
+dentro: à página estática e às respostas que vêm do Tomcat através do proxy. Dentro de um só `location`,
+o outro continuaria a anunciar a versão. Com a diretiva desligada, o cabeçalho passa a ser apenas
+`Server: nginx`, e as páginas de erro do próprio Nginx também deixam de mostrar a versão.
+
+**Cada camada revela a versão à sua maneira.** O Tomcat 11 já não envia o cabeçalho `Server`, por isso o
+cabeçalho das respostas era todo do Nginx. A versão do Tomcat estava no corpo das suas páginas de erro,
+que são geradas pela `ErrorReportValve`. O `showServerInfo="false"` tira o nome e a versão, e o
+`showReport="false"` tira também a descrição do erro, ficando só o código e a respetiva mensagem.
+Esconder a versão só no Nginx não chegava, porque o Nginx passa as páginas de erro do Tomcat sem as
+alterar.
+
+**O sítio de uma valve depende do seu alcance.** A `RemoteIpValve` da etapa 6 está no `ROOT.xml`, o
+contexto da aplicação. A valve dos relatórios de erro configura-se no `<Host>` do `server.xml`, por isso
+abrange todos os pedidos ao host, incluindo os que não correspondem a nenhuma aplicação.
+
+**Passar a ser dono de um ficheiro de configuração copiado.** Para mudar um elemento, tive de trazer o
+`server.xml` inteiro para o repositório. A partir de agora, essa cópia é minha: se uma futura imagem do
+Tomcat alterar o seu `server.xml` por defeito, a minha cópia não recebe essas alterações. A tag da imagem
+está fixa na `11.0`, o que reduz o risco, mas o ficheiro deve ser comparado com o da imagem quando
+atualizar o Tomcat.
+
+**Por si só, isto não é proteção a sério.** Esconder as versões só tira uma pista fácil. Um atacante pode
+continuar a tentar as vulnerabilidades conhecidas às cegas, por isso a verdadeira defesa é manter as
+imagens atualizadas. Mesmo assim vale a pena, porque não custa nada e torna menos eficazes os scanners
+automáticos.
+
+#### A ter em conta
+
+**Bind mounts de um único ficheiro e os editores.** Não me aconteceu, mas é uma armadilha comum. O `default.conf` está montado sozinho, como um único
+ficheiro. Alguns editores gravam escrevendo um ficheiro novo e trocando-o pelo antigo, o que lhe dá um
+inode novo, enquanto o contentor continua a ver o antigo. Reiniciar o contentor com
+`docker compose restart web` aplica a alteração em qualquer caso.

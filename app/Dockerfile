@@ -7,6 +7,7 @@ RUN mvn package
 
 FROM tomcat:11.0-jre21-temurin
 ENV CATALINA_OPTS="-Dorg.apache.tomcat.util.digester.PROPERTY_SOURCE=org.apache.tomcat.util.digester.EnvironmentPropertySource"
+COPY tomcat/server.xml /usr/local/tomcat/conf/server.xml
 COPY --from=build /build/drivers/ /usr/local/tomcat/lib/
 COPY tomcat/ROOT.xml /usr/local/tomcat/conf/Catalina/localhost/ROOT.xml
 COPY --from=build /build/target/app.war /usr/local/tomcat/webapps/ROOT.war

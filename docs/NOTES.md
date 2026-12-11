@@ -942,3 +942,50 @@ crashed containers, by a restart policy, which is the next part of this step.
 **A container that "disappeared".** After adding the health check to `app` but not yet the dependency to
 `web`, `docker compose ps` listed only `db` and `app`. Without `-a` it hides stopped containers, and
 `docker compose ps -a` showed `web` as `Exited (1)`, for the same startup-order reason as before.
+
+### Restart policy
+
+By default a container that exits stays stopped, as the `web` container did with `Exited (1)` until I
+started it by hand. A restart policy tells the Docker daemon what to do when a container's main process
+ends.
+
+Once I understood the options, I asked the AI assistant to add the line to the three services, then
+applied and tested it myself.
+
+#### What I did
+
+1. Added `restart: unless-stopped` to `db`, `web` and `app`, right after `image:` or `build:`.
+2. Made Nginx exit from inside with `docker compose exec web nginx -s stop` and checked that the
+   container came back on its own, with `RestartCount` at 1.
+3. Stopped it with `docker compose stop web` and checked that, this time, it stayed stopped.
+
+#### What I learned
+
+**The four policies.**
+
+| Policy | Restarts the container |
+|--------|------------------------|
+| `"no"` | never (the default) |
+| `on-failure` | only when it exits with a non-zero code |
+| `always` | whenever it exits, and when the daemon starts |
+| `unless-stopped` | like `always`, except after it was stopped by hand |
+
+The difference between `always` and `unless-stopped` only shows after a reboot: a container I stopped on
+purpose stays stopped with `unless-stopped`, but comes back with `always`. That is why `unless-stopped` is
+the usual choice.
+
+**The daemon restarts containers, not Compose.** When the machine boots, `dockerd` (enabled at boot in
+step 1a) brings the containers back by itself, without anyone running `docker compose up`, and in that case
+`depends_on` is not applied. Nginx may start before Tomcat, fail and be restarted until Tomcat is ready, so
+the restart policy also covers the startup-order problem in that situation.
+
+**Docker does not restart unhealthy containers.** The policy only reacts when the main process exits. A
+Tomcat that hangs but stays alive is marked `unhealthy` and keeps running. Replacing unhealthy containers is
+the job of an orchestrator such as Kubernetes or Docker Swarm.
+
+**Backoff between attempts.** If a container keeps failing, Docker waits longer between each restart,
+doubling the delay, so a crash loop does not overload the machine.
+
+**A manual start resets the counter.** After `docker compose start web`, `docker inspect` showed
+`RestartCount` back at 0, so the counter only reflects restarts made by the policy since the last manual
+start.

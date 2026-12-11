@@ -972,3 +972,52 @@ que terminam, por uma política de restart, que é a próxima parte desta etapa.
 **Um contentor que "desapareceu".** Depois de acrescentar o healthcheck ao `app`, mas ainda sem a
 dependência no `web`, o `docker compose ps` só mostrava o `db` e o `app`. Sem `-a`, esconde os contentores
 parados, e o `docker compose ps -a` mostrou o `web` com `Exited (1)`, pela mesma razão de ordem de arranque.
+
+### Política de restart
+
+Por defeito, um contentor que termina fica parado, como aconteceu com o contentor `web` em `Exited (1)`
+até eu o arrancar à mão. Uma política de restart diz ao daemon do Docker o que fazer quando o processo
+principal de um contentor termina.
+
+Depois de perceber as opções, pedi ao assistente de IA para acrescentar a linha aos três serviços, e fui
+eu que apliquei e testei.
+
+#### O que fiz
+
+1. Acrescentei `restart: unless-stopped` ao `db`, ao `web` e ao `app`, logo a seguir ao `image:` ou ao
+   `build:`.
+2. Fiz o Nginx terminar por dentro com `docker compose exec web nginx -s stop` e verifiquei que o
+   contentor voltou sozinho, com o `RestartCount` a 1.
+3. Parei-o com `docker compose stop web` e verifiquei que, desta vez, ficou parado.
+
+#### O que aprendi
+
+**As quatro políticas.**
+
+| Política | Reinicia o contentor |
+|----------|----------------------|
+| `"no"` | nunca (é o defeito) |
+| `on-failure` | só quando termina com um código diferente de zero |
+| `always` | sempre que termina, e quando o daemon arranca |
+| `unless-stopped` | como o `always`, exceto depois de ter sido parado à mão |
+
+A diferença entre o `always` e o `unless-stopped` só se nota depois de reiniciar a máquina: um contentor
+que parei de propósito fica parado com o `unless-stopped`, mas volta com o `always`. É por isso que o
+`unless-stopped` é a escolha habitual.
+
+**Quem reinicia os contentores é o daemon, não o Compose.** Quando a máquina arranca, o `dockerd` (que
+ficou a arrancar com o sistema na etapa 1a) volta a levantar os contentores sozinho, sem ninguém correr
+`docker compose up`, e nesse caso o `depends_on` não é aplicado. O Nginx pode arrancar antes do Tomcat,
+falhar e ser reiniciado até o Tomcat estar pronto, por isso a política de restart cobre também o problema
+da ordem de arranque nessa situação.
+
+**O Docker não reinicia contentores `unhealthy`.** A política só reage quando o processo principal
+termina. Um Tomcat pendurado mas vivo fica marcado como `unhealthy` e continua a correr. Substituir
+contentores doentes é trabalho de um orquestrador, como o Kubernetes ou o Docker Swarm.
+
+**Intervalo crescente entre tentativas.** Se um contentor continuar a falhar, o Docker espera cada vez
+mais entre cada restart, duplicando o intervalo, para que um ciclo de falhas não sobrecarregue a máquina.
+
+**Um arranque manual reinicia o contador.** Depois do `docker compose start web`, o `docker inspect`
+mostrou o `RestartCount` de novo a 0, por isso o contador só reflete os restarts feitos pela política
+desde o último arranque manual.

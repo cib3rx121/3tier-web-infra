@@ -1,6 +1,7 @@
 services:
   db:
     image: postgres:17-alpine
+    restart: unless-stopped
 
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
@@ -21,6 +22,7 @@ services:
 
   web:
     image: nginx:1.27-alpine
+    restart: unless-stopped
 
     volumes:
       - ./nginx/html:/usr/share/nginx/html:ro
@@ -38,6 +40,7 @@ services:
   
   app:
     build: ./app
+    restart: unless-stopped
 
     environment:
       DB_HOST: db

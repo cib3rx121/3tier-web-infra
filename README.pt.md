@@ -6,12 +6,12 @@
 
 Uma infraestrutura de três camadas para uma aplicação web em Java, em contentores Docker.
 
-Estou a construir este projeto passo a passo para aprender os fundamentos de infraestrutura na prática:
+Construí este projeto passo a passo para aprender os fundamentos de infraestrutura na prática:
 contentores, redes, reverse proxy, servidores aplicacionais e bases de dados, bem como as práticas que os
-mantêm seguros e fiáveis. O projeto ainda está em curso. Documento cada etapa, incluindo os problemas que
-encontrei e como os resolvi, em [docs/NOTES.pt.md](docs/NOTES.pt.md).
+mantêm seguros e fiáveis. Cada etapa, incluindo os problemas que encontrei e como os resolvi, está
+documentada em [docs/NOTES.pt.md](docs/NOTES.pt.md).
 
-## Arquitetura alvo
+## Arquitetura
 
 ```mermaid
 flowchart LR
@@ -115,3 +115,19 @@ O GitHub Actions corre o mesmo script a cada push e pull request para o `main`
 ([.github/workflows/ci.yml](.github/workflows/ci.yml)): constrói a stack completa numa máquina Ubuntu
 limpa, espera que os healthchecks passem, corre os testes e mostra os logs dos contentores se alguma
 coisa falhar.
+
+## Trabalho com IA
+
+Construí este projeto com um assistente de IA (Claude) a trabalhar ao meu lado, como trabalharia com um
+colega mais experiente. Fui eu que tomei as decisões, escrevi a configuração da infraestrutura, fiz o
+deploy de cada alteração e resolvi tudo o que se partiu pelo caminho. O assistente explicou-me os
+conceitos quando precisei, reviu a minha configuração e orientou-me quando fiquei bloqueado. Também
+acrescentou algumas linhas de configuração a meu pedido, depois de as explicar.
+
+Algumas partes estavam fora do que me propus aprender aqui, por isso foi o assistente que as escreveu e
+eu revi-as: a aplicação Java (a minha formação é em C e Assembly), o script de testes em shell, o workflow
+de CI e a página inicial. Também me ajudou a escrever esta documentação a partir do que fiz e aprendi em
+cada etapa.
+
+Cada etapa em [docs/NOTES.pt.md](docs/NOTES.pt.md) indica que partes foram minhas e quais foram do
+assistente.

@@ -6,12 +6,12 @@
 
 A containerized three-tier setup for a Java web application, built with Docker.
 
-I'm building this project step by step to learn infrastructure fundamentals hands-on: containers,
+I built this project step by step to learn infrastructure fundamentals hands-on: containers,
 networking, reverse proxying, application servers and databases, along with the practices that keep
-them secure and reliable. It is still in progress. I document each step, including the problems I hit
-and how I solved them, in [docs/NOTES.md](docs/NOTES.md).
+them secure and reliable. Every step, including the problems I hit and how I solved them, is documented
+in [docs/NOTES.md](docs/NOTES.md).
 
-## Target architecture
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -115,3 +115,17 @@ GitHub Actions runs the same script on every push and pull request to `main`
 ([.github/workflows/ci.yml](.github/workflows/ci.yml)): it builds the whole stack on a clean Ubuntu
 machine, waits for the health checks to pass, runs the tests and prints the container logs if anything
 fails.
+
+## Working with AI
+
+I built this project with an AI assistant (Claude) working alongside me, much as I would work with a
+more experienced colleague. I made the decisions, wrote the infrastructure configuration, deployed every
+change and worked through everything that broke. The assistant explained concepts when I needed them,
+reviewed my configuration and pointed me in the right direction when I was stuck. It also added
+a few configuration lines at my request, after explaining them.
+
+Some parts were outside what I set out to learn here, so the assistant wrote them and I reviewed them:
+the Java application (my background is C and Assembly), the shell test script, the CI workflow and the
+landing page. It also helped me write this documentation from what I did and learned at each step.
+
+Each step in [docs/NOTES.md](docs/NOTES.md) records which parts were mine and which were the assistant's.

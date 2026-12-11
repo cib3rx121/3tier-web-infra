@@ -989,3 +989,86 @@ doubling the delay, so a crash loop does not overload the machine.
 **A manual start resets the counter.** After `docker compose start web`, `docker inspect` showed
 `RestartCount` back at 0, so the counter only reflects restarts made by the policy since the last manual
 start.
+
+### Running Tomcat as a non-root user
+
+The official Tomcat image does not set a user (`docker image inspect` shows `User=""`), so Tomcat was
+running as root:
+
+```
+$ docker compose exec app id
+uid=0(root) gid=0(root) groups=0(root)
+```
+
+At my request, the AI assistant made the changes step by step, explaining each one and showing it to me
+before I rebuilt and tested the image.
+
+#### What I did
+
+1. Created a system user in the final stage of the Dockerfile and switched to it at the end:
+
+   ```dockerfile
+   RUN useradd --system --no-create-home --shell /usr/sbin/nologin tomcat
+   ...
+   USER tomcat
+   ```
+
+2. Rebuilt the image and watched the deployment fail (see Troubleshooting).
+3. Changed the `<Host>` in `server.xml` to `unpackWARs="false" autoDeploy="false"`, so Tomcat runs the
+   application directly from the `.war` and never needs to write to `webapps/`.
+4. Rebuilt again and checked the user, the permissions and the application.
+
+#### What I learned
+
+**Why root in a container matters.** Without user namespaces, UID 0 inside the container is the same
+UID 0 as on the host. A vulnerability in the application would give an attacker code execution as root
+inside the container, and with a container escape (a kernel bug or a careless mount) root on the host.
+Root inside the container can also change everything in it: the configuration, the driver and the
+application itself. Tomcat does not need any of that, and it listens on 8080, so it does not need root to
+bind a privileged port either, unlike the Nginx master process on port 80.
+
+**The user for a service.** `--system` creates an account with a low UID and no password ageing, the kind
+used for services rather than people. `--no-create-home` skips the home directory, and
+`--shell /usr/sbin/nologin` refuses any login with the account. The `RUN` sits near the top of the final
+stage, because it never changes and stays cached.
+
+**`USER` only affects what comes after it.** The `COPY` steps before it still run as root, so the files
+they create stay owned by root and read-only for Tomcat. The process the container runs
+(`catalina.sh run`) starts as `tomcat`.
+
+**Where Tomcat actually needs to write.** The image had already prepared `logs/`, `temp/` and `work/`
+with mode `1777` (writable by everyone, with the sticky bit, like `/tmp`) for running as another user.
+`conf/`, `lib/`, `bin/` and `webapps/` are owned by root and should stay that way.
+
+**Not unpacking the `.war` is the least-privilege fix.** The alternative was to give `tomcat` write access
+to `webapps/` with `chown`. With `autoDeploy="true"`, though, Tomcat deploys any `.war` that appears in that
+folder, so an attacker able to write a file there could run their own application. Running from the
+packed `.war` keeps the application files read-only. `autoDeploy="false"` fits a container anyway: the
+application is fixed in the image and is changed by building a new image, not by copying files into a
+running container.
+
+**What the tests showed.**
+
+| Test | Result |
+|------|--------|
+| `id` | `uid=999(tomcat)` |
+| `ls webapps` | only `ROOT.war`, no unpacked `ROOT/` folder |
+| `touch /usr/local/tomcat/conf/teste` | `Permission denied` |
+| `curl localhost:8080/notes` | the notes, as before |
+
+#### Troubleshooting
+
+**Tomcat started without the application.** After adding only `useradd` and `USER`, `docker compose up`
+failed with `dependency failed to start: container 3tier-web-infra-app-1 is unhealthy`. The root cause
+in the log was:
+
+```
+SEVERE ... Exception fixing docBase for context []
+java.io.IOException: Unable to create the directory [/usr/local/tomcat/webapps/ROOT]
+```
+
+By default Tomcat unpacks `ROOT.war` into `webapps/ROOT/`, and the `tomcat` user cannot create folders in
+a directory owned by root. The interesting part is that the log still ended with
+`Server startup in [1030] milliseconds`: the process was alive, but the application did not exist, so
+`/health` returned 404. The health check caught it because it tests the application rather than the
+process: `curl -f` failed, the container became `unhealthy`, and Compose refused to go on.

@@ -1021,3 +1021,86 @@ mais entre cada restart, duplicando o intervalo, para que um ciclo de falhas nã
 **Um arranque manual reinicia o contador.** Depois do `docker compose start web`, o `docker inspect`
 mostrou o `RestartCount` de novo a 0, por isso o contador só reflete os restarts feitos pela política
 desde o último arranque manual.
+
+### Correr o Tomcat sem root
+
+A imagem oficial do Tomcat não define utilizador (o `docker image inspect` mostra `User=""`), por isso o
+Tomcat estava a correr como root:
+
+```
+$ docker compose exec app id
+uid=0(root) gid=0(root) groups=0(root)
+```
+
+A meu pedido, o assistente de IA fez as alterações passo a passo, explicando cada uma e mostrando-ma
+antes de eu reconstruir e testar a imagem.
+
+#### O que fiz
+
+1. Criei um utilizador de sistema na etapa final do Dockerfile e mudei para ele no fim:
+
+   ```dockerfile
+   RUN useradd --system --no-create-home --shell /usr/sbin/nologin tomcat
+   ...
+   USER tomcat
+   ```
+
+2. Reconstruí a imagem e vi a instalação da aplicação falhar (ver Resolução de problemas).
+3. Mudei o `<Host>` no `server.xml` para `unpackWARs="false" autoDeploy="false"`, para o Tomcat correr a
+   aplicação diretamente a partir do `.war` e nunca precisar de escrever no `webapps/`.
+4. Reconstruí outra vez e verifiquei o utilizador, as permissões e a aplicação.
+
+#### O que aprendi
+
+**Porque é que o root num contentor importa.** Sem user namespaces, o UID 0 dentro do contentor é o mesmo
+UID 0 do host. Uma vulnerabilidade na aplicação daria a um atacante execução de código como root dentro do
+contentor e, se conseguisse escapar do contentor (um bug no kernel ou um mount descuidado), root no host.
+Dentro do contentor, o root pode também alterar tudo: a configuração, o driver e a própria aplicação. O
+Tomcat não precisa de nada disso e escuta no 8080, por isso também não precisa de root para abrir um porto
+privilegiado, ao contrário do processo master do Nginx no porto 80.
+
+**O utilizador de um serviço.** O `--system` cria uma conta com UID baixo e sem expiração de password, o
+tipo de conta usado para serviços e não para pessoas. O `--no-create-home` dispensa a pasta pessoal, e o
+`--shell /usr/sbin/nologin` recusa qualquer sessão com essa conta. O `RUN` fica perto do topo da etapa
+final, porque nunca muda e fica em cache.
+
+**O `USER` só afeta o que vem depois dele.** Os passos `COPY` anteriores continuam a correr como root, por
+isso os ficheiros que criam ficam do root e só de leitura para o Tomcat. O processo que o contentor corre
+(`catalina.sh run`) arranca como `tomcat`.
+
+**Onde o Tomcat precisa mesmo de escrever.** A imagem já tinha preparado o `logs/`, o `temp/` e o `work/`
+com permissões `1777` (graváveis por todos, com sticky bit, como o `/tmp`) para correr com outro
+utilizador. O `conf/`, o `lib/`, o `bin/` e o `webapps/` pertencem ao root e devem continuar assim.
+
+**Não descompactar o `.war` é a correção com menos privilégios.** A alternativa era dar ao `tomcat`
+permissão de escrita no `webapps/` com `chown`. Mas, com `autoDeploy="true"`, o Tomcat instala qualquer
+`.war` que apareça nessa pasta, por isso um atacante que lá conseguisse escrever um ficheiro poria a correr
+a aplicação dele. Correr a partir do `.war` compactado mantém os ficheiros da aplicação só de leitura. O
+`autoDeploy="false"` faz sentido num contentor de qualquer forma: a aplicação está fixa na imagem e muda-se
+construindo uma imagem nova, não copiando ficheiros para um contentor em execução.
+
+**O que os testes mostraram.**
+
+| Teste | Resultado |
+|-------|-----------|
+| `id` | `uid=999(tomcat)` |
+| `ls webapps` | só o `ROOT.war`, sem a pasta `ROOT/` descompactada |
+| `touch /usr/local/tomcat/conf/teste` | `Permission denied` |
+| `curl localhost:8080/notes` | as notas, como antes |
+
+#### Resolução de problemas
+
+**O Tomcat arrancou sem a aplicação.** Depois de acrescentar só o `useradd` e o `USER`, o
+`docker compose up` falhou com `dependency failed to start: container 3tier-web-infra-app-1 is unhealthy`.
+A causa original no log era:
+
+```
+SEVERE ... Exception fixing docBase for context []
+java.io.IOException: Unable to create the directory [/usr/local/tomcat/webapps/ROOT]
+```
+
+Por defeito, o Tomcat descompacta o `ROOT.war` para `webapps/ROOT/`, e o utilizador `tomcat` não consegue
+criar pastas numa pasta que pertence ao root. O interessante é que o log terminava na mesma com
+`Server startup in [1030] milliseconds`: o processo estava vivo, mas a aplicação não existia, por isso o
+`/health` devolvia 404. O healthcheck apanhou o problema porque testa a aplicação e não o processo: o
+`curl -f` falhou, o contentor ficou `unhealthy` e o Compose recusou-se a continuar.

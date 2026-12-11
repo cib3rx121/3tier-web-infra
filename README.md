@@ -34,6 +34,9 @@ flowchart LR
   through internal Docker networks.
 - The Java application is compiled during the Docker image build (multi-stage), so Docker is the only
   prerequisite.
+- Each component gets only the privileges it needs: Tomcat runs as an unprivileged user with read-only
+  application files, and the application connects to the database with a role limited to reading and
+  adding notes.
 - Health checks control the startup order, but the application is also expected to recover on its own
   if the database goes down later.
 
@@ -46,7 +49,8 @@ flowchart LR
 - [x] Package the Java app and run it on Tomcat
 - [x] Connect the app to PostgreSQL
 - [x] Put Nginx in front of Tomcat as a reverse proxy
-- [ ] Hardening: network isolation, health checks, non-root containers, least-privilege database user
+- [x] Hardening: hidden server versions, separate frontend and backend networks, health checks and
+  startup order, restart policy, non-root Tomcat, least-privilege database user
 - [ ] CI pipeline with automated smoke tests
 
 ## Requirements
@@ -59,14 +63,15 @@ All three tiers are wired together. Nginx is the only entry point: it serves the
 `/` itself and forwards every other request to Tomcat, which reads and writes notes in PostgreSQL
 through a connection pool. The database schema is created automatically on first start.
 
-Credentials are not stored in the repository. Copy the example file and set your own password:
+Credentials are not stored in the repository. Copy the example file and set your own passwords, one for
+the PostgreSQL superuser and one for the application's database user:
 
 ```
 cp .env.example .env
 ```
 
-`.env` is listed in `.gitignore`, so it never gets committed. Compose refuses to start if
-`POSTGRES_PASSWORD` is missing.
+`.env` is listed in `.gitignore`, so it never gets committed. Compose refuses to start if any of the
+variables is missing.
 
 Then start the stack and try it through Nginx:
 

@@ -1104,3 +1104,85 @@ criar pastas numa pasta que pertence ao root. O interessante é que o log termin
 `Server startup in [1030] milliseconds`: o processo estava vivo, mas a aplicação não existia, por isso o
 `/health` devolvia 404. O healthcheck apanhou o problema porque testa a aplicação e não o processo: o
 `curl -f` falhou, o contentor ficou `unhealthy` e o Compose recusou-se a continuar.
+
+### Um utilizador da base de dados com privilégios mínimos
+
+O Tomcat ligava-se ao PostgreSQL como `postgres`, um superutilizador. Através de qualquer falha na
+aplicação, como uma SQL injection, um atacante herdaria tudo o que esse utilizador pode fazer: ler ou
+apagar qualquer tabela, criar utilizadores e até correr comandos do sistema operativo no contentor da base
+de dados com `COPY ... PROGRAM`.
+
+A meu pedido, o assistente de IA fez as alterações passo a passo e mostrou-me cada uma para eu rever.
+Testou primeiro o script de inicialização num contentor PostgreSQL descartável. Fui eu que escolhi a
+password, recriei a base de dados e corri os testes.
+
+#### O que fiz
+
+1. Listei o que a aplicação precisa realmente:
+
+   | A aplicação | Permissão |
+   |-------------|-----------|
+   | liga-se à `dbapp` | `CONNECT` na base de dados |
+   | vê as tabelas do `public` | `USAGE` no schema |
+   | lista as notas (`GET /notes`) | `SELECT` na `notes` |
+   | acrescenta notas (`POST /notes`) | `INSERT` na `notes` |
+   | obtém o próximo `id` (`SERIAL`) | `USAGE` na sequência `notes_id_seq` |
+
+   Mais nada: nem `UPDATE`, nem `DELETE`, nem criar ou apagar tabelas. A tabela continua a pertencer ao
+   `postgres`.
+
+2. Acrescentei a `APP_DB_USER` e a `APP_DB_PASSWORD` ao `.env` e ao `.env.example`, com uma password
+   diferente da do superutilizador, para que a fuga de uma não exponha a outra.
+3. Escrevi o `db/init/02-app-user.sh`, que cria o utilizador e lhe dá exatamente essas permissões. Corre
+   depois do `01-schema.sql` porque o entrypoint corre os scripts por ordem alfabética, por isso a tabela
+   já existe.
+4. Passei as variáveis novas ao `db` (para o script) e apontei o `DB_USER` e o `DB_PASSWORD` do `app` para
+   elas. O `ROOT.xml` e o código Java não mudaram, porque já usavam `${DB_USER}` e `${DB_PASSWORD}`.
+5. Recriei a base de dados com `docker compose down -v`, para os scripts de inicialização voltarem a
+   correr.
+
+#### O que aprendi
+
+**Porquê um script de shell e não SQL.** Um ficheiro `.sql` não consegue ler variáveis de ambiente, e a
+password não pode ficar escrita no repositório. O entrypoint também corre os ficheiros `.sh` de
+`/docker-entrypoint-initdb.d`: executa-os se forem executáveis e faz `source` dos outros. Tornei o script
+executável, para correr num processo próprio; o Git guarda essa permissão.
+
+**Passar valores ao `psql` em segurança.** O SQL é enviado através de um heredoc, `<<'EOSQL'`. As aspas
+impedem a shell de substituir o que quer que seja lá dentro. Os valores entram como variáveis do `psql`
+(`-v app_user=...`): o `:"app_user"` é inserido como identificador entre aspas e o `:'app_password'` como
+texto entre plicas, com escaping, por isso uma password com uma plica não parte o comando nem permite
+injetar SQL. O script foi testado de propósito com a password `it's-a-test`.
+
+**Falhar cedo.** O `set -eu` para o script no primeiro comando que falhe ou numa variável que não exista,
+em vez de continuar com um valor vazio. O `-v ON_ERROR_STOP=1` faz o mesmo dentro do `psql`, que por
+defeito continua depois de um comando falhar. No Compose, todas as variáveis novas usam
+`${...:?mensagem}`, por isso um valor em falta impede a stack de arrancar, em vez de criar um utilizador
+com a password vazia.
+
+**A aplicação deixou de conhecer a password do superutilizador.** Antes, quem controlasse o contentor do
+Tomcat podia lê-la com `env`. Agora só tem as credenciais de um utilizador que consegue ler e acrescentar
+notas.
+
+**Mudar a password mais tarde.** Tal como a `POSTGRES_PASSWORD`, a `APP_DB_PASSWORD` só é aplicada quando
+o volume está vazio. Mudá-la depois no `.env` partiria a ligação, porque o utilizador na base de dados
+ficaria com a antiga. Tem de ser mudada nos dois sítios: `ALTER ROLE appuser PASSWORD '...'` no `psql` e
+depois `docker compose up -d app`, para o Compose recriar o contentor com o valor novo. No `.env`, o `$`
+começa uma variável mesmo lá dentro, e o `#` depois de um espaço começa um comentário, por isso é melhor
+evitar os dois nas passwords, a não ser que o valor esteja entre plicas.
+
+**O que os testes mostraram.**
+
+| Teste | Resultado |
+|-------|-----------|
+| `\du` | `appuser` sem atributos, ao lado do superutilizador `postgres` |
+| `pg_stat_activity` | o pool ligado como `appuser`, a partir do endereço do contentor `app` |
+| `POST /notes` | `Note added` (201): o `INSERT` e a sequência funcionam |
+| `SELECT * FROM notes` como `appuser` | funciona |
+| `DELETE FROM notes` | `permission denied for table notes` |
+| `UPDATE notes ...` | `permission denied for table notes` |
+| `DROP TABLE notes` | `must be owner of table notes` |
+| `CREATE TABLE teste ...` | `permission denied for schema public` |
+
+O último resultado vem de uma mudança no PostgreSQL 15: por defeito, os utilizadores comuns deixaram de
+poder criar objetos no schema `public`.

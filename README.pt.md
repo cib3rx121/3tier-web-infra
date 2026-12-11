@@ -34,6 +34,9 @@ flowchart LR
   redes internas do Docker.
 - A aplicação Java é compilada durante o build da imagem Docker (multi-stage), por isso o Docker é o
   único pré-requisito.
+- Cada componente tem só os privilégios de que precisa: o Tomcat corre com um utilizador sem privilégios
+  e com os ficheiros da aplicação só de leitura, e a aplicação liga-se à base de dados com um utilizador
+  que só pode ler e acrescentar notas.
 - Os healthchecks controlam a ordem de arranque, mas a aplicação também deve recuperar sozinha se a
   base de dados falhar mais tarde.
 
@@ -46,7 +49,8 @@ flowchart LR
 - [x] Empacotar a aplicação Java e corrê-la no Tomcat
 - [x] Ligar a aplicação ao PostgreSQL
 - [x] Colocar o Nginx à frente do Tomcat como reverse proxy
-- [ ] Hardening: isolamento de redes, healthchecks, contentores sem root, utilizador da base de dados com privilégios mínimos
+- [x] Hardening: versões dos servidores escondidas, redes frontend e backend separadas, healthchecks e
+  ordem de arranque, política de restart, Tomcat sem root, utilizador da base de dados com privilégios mínimos
 - [ ] Pipeline de CI com testes automáticos
 
 ## Requisitos
@@ -60,14 +64,15 @@ inicial estática em `/` e reencaminha todos os outros pedidos para o Tomcat, qu
 PostgreSQL através de um pool de ligações. O schema da base de dados é criado automaticamente no
 primeiro arranque.
 
-As credenciais não estão guardadas no repositório. Copia o ficheiro de exemplo e define a tua password:
+As credenciais não estão guardadas no repositório. Copia o ficheiro de exemplo e define as tuas passwords,
+uma para o superutilizador do PostgreSQL e outra para o utilizador da aplicação na base de dados:
 
 ```
 cp .env.example .env
 ```
 
-O `.env` está no `.gitignore`, por isso nunca entra num commit. O Compose recusa-se a arrancar se a
-`POSTGRES_PASSWORD` não estiver definida.
+O `.env` está no `.gitignore`, por isso nunca entra num commit. O Compose recusa-se a arrancar se
+alguma das variáveis não estiver definida.
 
 Depois arranca a stack e experimenta através do Nginx:
 

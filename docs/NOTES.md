@@ -1072,3 +1072,83 @@ a directory owned by root. The interesting part is that the log still ended with
 `Server startup in [1030] milliseconds`: the process was alive, but the application did not exist, so
 `/health` returned 404. The health check caught it because it tests the application rather than the
 process: `curl -f` failed, the container became `unhealthy`, and Compose refused to go on.
+
+### A least-privilege database user
+
+Tomcat was connecting to PostgreSQL as `postgres`, a superuser. Through any flaw in the application, such
+as an SQL injection, an attacker would inherit everything that role can do: read or drop any table,
+create roles, and even run operating system commands in the database container with `COPY ... PROGRAM`.
+
+At my request, the AI assistant made the changes step by step and showed me each one to review. It
+tested the init script in a throwaway PostgreSQL container first. I chose the password, recreated the
+database and ran the tests.
+
+#### What I did
+
+1. Listed what the application actually needs:
+
+   | The application | Privilege |
+   |-----------------|-----------|
+   | connects to `dbapp` | `CONNECT` on the database |
+   | sees the tables in `public` | `USAGE` on the schema |
+   | lists notes (`GET /notes`) | `SELECT` on `notes` |
+   | adds notes (`POST /notes`) | `INSERT` on `notes` |
+   | gets the next `id` (`SERIAL`) | `USAGE` on the sequence `notes_id_seq` |
+
+   Nothing else: no `UPDATE`, no `DELETE`, no creating or dropping tables. The table still belongs to
+   `postgres`.
+
+2. Added `APP_DB_USER` and `APP_DB_PASSWORD` to `.env` and `.env.example`, with a password different from
+   the superuser's, so that one leaking does not expose the other.
+3. Wrote `db/init/02-app-user.sh`, which creates the role and grants exactly those privileges. It runs
+   after `01-schema.sql` because the entrypoint runs the scripts in alphabetical order, so the table
+   already exists.
+4. Passed the new variables to `db` (for the script) and pointed `DB_USER` and `DB_PASSWORD` of `app` at
+   them. `ROOT.xml` and the Java code did not change, since they already used `${DB_USER}` and
+   `${DB_PASSWORD}`.
+5. Recreated the database with `docker compose down -v` so the init scripts would run again.
+
+#### What I learned
+
+**Why a shell script and not SQL.** A `.sql` file cannot read environment variables, and the password
+must not be written in the repository. The entrypoint also runs `.sh` files from
+`/docker-entrypoint-initdb.d`: it executes them if they are executable and sources them otherwise. I made
+the script executable, so it runs in its own process; Git stores that permission bit.
+
+**Passing values safely to `psql`.** The SQL is sent through a heredoc, `<<'EOSQL'`. The quotes stop the
+shell from expanding anything inside it. The values go in as psql variables instead (`-v app_user=...`):
+`:"app_user"` is inserted as a quoted identifier and `:'app_password'` as a quoted, escaped string, so a
+password containing a quote cannot break the statement or inject SQL. The script was tested on purpose
+with the password `it's-a-test`.
+
+**Failing early.** `set -eu` stops the script at the first failed command or at an undefined variable,
+instead of carrying on with an empty value. `-v ON_ERROR_STOP=1` does the same inside `psql`, which by
+default continues after a failed statement. In Compose, every new variable uses `${...:?message}`, so a
+missing value stops the stack instead of creating a role with an empty password.
+
+**The application no longer knows the superuser's password.** Before, anyone controlling the Tomcat
+container could read it with `env`. Now it only holds the credentials of a role that can read and add
+notes.
+
+**Changing the password later.** Like `POSTGRES_PASSWORD`, `APP_DB_PASSWORD` is only applied when the
+volume is empty. Changing it in `.env` afterwards would break the connection, because the role in the
+database would keep the old one. It has to be changed in both places: `ALTER ROLE appuser PASSWORD '...'`
+in `psql`, then `docker compose up -d app` so Compose recreates the container with the new value. In
+`.env`, `$` starts a variable even there, and `#` after a space starts a comment, so both are best avoided
+in passwords unless the value is single-quoted.
+
+**What the tests showed.**
+
+| Test | Result |
+|------|--------|
+| `\du` | `appuser` with no attributes, next to the `postgres` superuser |
+| `pg_stat_activity` | the pool connected as `appuser` from the `app` container's address |
+| `POST /notes` | `Note added` (201): `INSERT` and the sequence work |
+| `SELECT * FROM notes` as `appuser` | works |
+| `DELETE FROM notes` | `permission denied for table notes` |
+| `UPDATE notes ...` | `permission denied for table notes` |
+| `DROP TABLE notes` | `must be owner of table notes` |
+| `CREATE TABLE teste ...` | `permission denied for schema public` |
+
+The last one comes from a change in PostgreSQL 15: ordinary roles can no longer create objects in the
+`public` schema by default.

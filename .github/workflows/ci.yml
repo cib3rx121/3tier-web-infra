@@ -1,0 +1,48 @@
+# Builds the whole stack on a clean machine and runs the smoke tests on every push and pull request.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# The workflow only needs to read the repository.
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    name: Build and smoke test the stack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      # .env is not in the repository. The example values are fine on a throwaway runner,
+      # and this also catches a variable missing from .env.example.
+      - name: Create .env from the example file
+        run: cp .env.example .env
+
+      - name: Validate the Compose file
+        run: docker compose config --quiet
+
+      # --wait returns once the services are healthy, and fails if one becomes unhealthy.
+      - name: Build and start the stack
+        run: docker compose up -d --build --wait --wait-timeout 180
+
+      - name: Show container status
+        run: docker compose ps -a
+
+      - name: Run the smoke tests
+        run: ./tests/smoke.sh
+
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose logs
+
+      - name: Stop the stack and remove its volumes
+        if: always()
+        run: docker compose down -v

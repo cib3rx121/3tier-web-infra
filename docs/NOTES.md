@@ -846,3 +846,99 @@ since Tomcat was already running.
 `docker compose down`. `down` only removes the networks described in the current file, and `default` was
 no longer there, so Compose left it behind. It had no containers attached, so I removed it with
 `docker network rm`. Running `down` before editing the file would have removed it.
+
+### Health checks and startup order
+
+The network step had just shown the problem: Nginx exited on startup with
+`host not found in upstream "app"` because it started before Tomcat. Compose does not guarantee any
+startup order unless it is told, and even then "started" is not the same as "ready".
+
+I wrote the health check for the database and the dependency of `web` on `app`. At my request, the AI
+assistant wrote the health check and dependency for `app`, after explaining each option, and I applied
+and tested the changes.
+
+#### What I did
+
+1. Added a health check to `db` that uses `pg_isready`:
+
+   ```yaml
+   healthcheck:
+     test: ["CMD-SHELL", "pg_isready -U postgres -d ${POSTGRES_DB}"]
+     interval: 5s
+     timeout: 3s
+     retries: 5
+   ```
+
+2. Added a health check to `app` that calls the application's own `/health` endpoint, and made it wait
+   for a healthy database:
+
+   ```yaml
+   healthcheck:
+     test: ["CMD-SHELL", "curl -fs http://localhost:8080/health"]
+     interval: 5s
+     timeout: 3s
+     retries: 5
+     start_period: 20s
+
+   depends_on:
+     db:
+       condition: service_healthy
+   ```
+
+3. Made `web` wait for a healthy `app` with the same `depends_on` form.
+4. Recreated the stack from scratch with `docker compose down` and `docker compose up -d`.
+
+#### What I learned
+
+**A health check is just an exit code.** Docker periodically runs the `test` command inside the
+container. Exit code 0 means healthy and anything else counts as a failure, the same convention as `$?`
+in the shell. After `retries` consecutive failures the container is marked `unhealthy`. The command runs
+inside the container, so it can only use tools installed there. I checked first: the PostgreSQL image has
+`pg_isready`, the Tomcat image (based on Ubuntu) has `curl`, and the Nginx image has BusyBox's `wget`.
+
+**`curl` succeeds on error pages unless told otherwise.** By default `curl` exits with 0 whenever it gets
+a response, even a 503, so Docker would consider Tomcat healthy with the database down. `-f` (`--fail`)
+makes it exit with an error for HTTP codes of 400 and above. Tested inside the container against a
+missing page: exit code 0 without `-f`, 22 with it.
+
+**What "healthy" means for each tier.** For the database, `pg_isready` checks that the server accepts
+connections. For Tomcat, `/health` returns 200 only if a connection from the pool is valid, so a healthy
+`app` means Tomcat is running and can reach PostgreSQL. That is a more useful definition than "the
+process is running".
+
+**`start_period` is a grace period.** Failures during the first 20 seconds do not count towards
+`retries`, which gives the JVM and Tomcat time to start. If the check passes earlier, the container
+becomes healthy straight away instead of waiting for the full period.
+
+**Short and long forms of `depends_on`.** The short form (`depends_on: [db]`) only waits for the other
+container to start. PostgreSQL needs a few seconds after starting before it accepts connections (the
+two-phase initialisation from step 2), so that would not be enough. The long form with
+`condition: service_healthy` waits for the health check to pass.
+
+**Dependencies chain.** `web` only depends on `app`, not on `db`. Tomcat cannot become healthy until the
+database is ready, so waiting for `app` already implies waiting for `db`. Listing `db` under `web` as
+well would add nothing, and it would suggest that Nginx talks to the database, right after separating the
+networks so that it cannot.
+
+The start times of the containers show the chain working:
+
+```
+db   12:46:03
+app  12:46:09   (waited for db to be healthy)
+web  12:46:14   (waited for app to be healthy)
+```
+
+**The Compose model is still declarative.** When I added the health check to `db` and ran
+`docker compose up -d`, only `db` was recreated. `web` and `app` stayed `Running` because their
+definitions had not changed, and Tomcat survived the database being recreated because its connection pool
+replaced the dead connections.
+
+**`depends_on` only matters at startup.** It decides the order in which containers are created. It does
+nothing if the database goes down later; that is handled by the application itself (step 5) and, for
+crashed containers, by a restart policy, which is the next part of this step.
+
+#### Troubleshooting
+
+**A container that "disappeared".** After adding the health check to `app` but not yet the dependency to
+`web`, `docker compose ps` listed only `db` and `app`. Without `-a` it hides stopped containers, and
+`docker compose ps -a` showed `web` as `Exited (1)`, for the same startup-order reason as before.

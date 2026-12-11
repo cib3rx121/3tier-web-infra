@@ -875,3 +875,100 @@ que lha indiquem com `depends_on`, que é a próxima parte desta etapa. Voltar a
 `docker compose down`. O `down` só remove as redes descritas no ficheiro atual e a `default` já lá não
 estava, por isso o Compose deixou-a para trás. Não tinha contentores ligados, por isso removi-a com
 `docker network rm`. Se tivesse corrido o `down` antes de alterar o ficheiro, ela teria sido removida.
+
+### Healthchecks e ordem de arranque
+
+O passo das redes tinha acabado de mostrar o problema: o Nginx terminou ao arrancar com
+`host not found in upstream "app"`, porque arrancou antes do Tomcat. O Compose não garante nenhuma ordem
+de arranque a não ser que lha indiquem e, mesmo assim, "arrancado" não é o mesmo que "pronto".
+
+Escrevi o healthcheck da base de dados e a dependência do `web` em relação ao `app`. A meu pedido, o
+assistente de IA escreveu o healthcheck e a dependência do `app`, depois de explicar cada opção, e fui eu
+que apliquei e testei as alterações.
+
+#### O que fiz
+
+1. Acrescentei ao `db` um healthcheck com o `pg_isready`:
+
+   ```yaml
+   healthcheck:
+     test: ["CMD-SHELL", "pg_isready -U postgres -d ${POSTGRES_DB}"]
+     interval: 5s
+     timeout: 3s
+     retries: 5
+   ```
+
+2. Acrescentei ao `app` um healthcheck que chama o próprio endpoint `/health` da aplicação, e pus o
+   `app` a esperar que a base de dados esteja saudável:
+
+   ```yaml
+   healthcheck:
+     test: ["CMD-SHELL", "curl -fs http://localhost:8080/health"]
+     interval: 5s
+     timeout: 3s
+     retries: 5
+     start_period: 20s
+
+   depends_on:
+     db:
+       condition: service_healthy
+   ```
+
+3. Pus o `web` a esperar que o `app` esteja saudável, com a mesma forma do `depends_on`.
+4. Recriei a stack do zero com `docker compose down` e `docker compose up -d`.
+
+#### O que aprendi
+
+**Um healthcheck é só um código de saída.** O Docker corre periodicamente o comando do `test` dentro do
+contentor. O código 0 significa saudável e qualquer outro conta como falha, a mesma convenção do `$?` na
+shell. Depois de `retries` falhas seguidas, o contentor fica marcado como `unhealthy`. O comando corre
+dentro do contentor, por isso só pode usar as ferramentas lá instaladas. Verifiquei primeiro: a imagem do
+PostgreSQL tem o `pg_isready`, a do Tomcat (baseada em Ubuntu) tem o `curl` e a do Nginx tem o `wget` do
+BusyBox.
+
+**O `curl` tem sucesso com páginas de erro, a não ser que lhe digam o contrário.** Por defeito, o `curl`
+termina com 0 sempre que recebe uma resposta, mesmo um 503, por isso o Docker consideraria o Tomcat
+saudável com a base de dados em baixo. O `-f` (`--fail`) fá-lo terminar com erro para códigos HTTP de 400
+para cima. Testado dentro do contentor com uma página inexistente: código 0 sem o `-f` e 22 com ele.
+
+**O que "saudável" significa em cada camada.** Na base de dados, o `pg_isready` verifica se o servidor
+aceita ligações. No Tomcat, o `/health` só devolve 200 se uma ligação do pool for válida, por isso um
+`app` saudável quer dizer que o Tomcat está a correr e consegue chegar ao PostgreSQL. É uma definição mais
+útil do que "o processo está a correr".
+
+**O `start_period` é um período de tolerância.** As falhas nos primeiros 20 segundos não contam para as
+`retries`, o que dá tempo à JVM e ao Tomcat para arrancarem. Se o teste passar antes, o contentor fica
+logo saudável, sem esperar o período todo.
+
+**As formas curta e longa do `depends_on`.** A forma curta (`depends_on: [db]`) só espera que o outro
+contentor arranque. O PostgreSQL precisa de alguns segundos depois de arrancar para aceitar ligações (a
+inicialização em duas fases da etapa 2), por isso não chegaria. A forma longa, com
+`condition: service_healthy`, espera que o healthcheck passe.
+
+**As dependências encadeiam-se.** O `web` só depende do `app`, não do `db`. O Tomcat não consegue ficar
+saudável enquanto a base de dados não estiver pronta, por isso esperar pelo `app` já implica esperar pelo
+`db`. Pôr também o `db` no `web` não acrescentava nada e daria a entender que o Nginx fala com a base de
+dados, logo depois de ter separado as redes para que não consiga.
+
+As horas de arranque dos contentores mostram a cadeia a funcionar:
+
+```
+db   12:46:03
+app  12:46:09   (esperou que o db ficasse saudável)
+web  12:46:14   (esperou que o app ficasse saudável)
+```
+
+**O modelo do Compose continua a ser declarativo.** Quando acrescentei o healthcheck ao `db` e corri
+`docker compose up -d`, só o `db` foi recriado. O `web` e o `app` ficaram `Running` porque a definição
+deles não tinha mudado, e o Tomcat aguentou a recriação da base de dados porque o pool de ligações
+substituiu as ligações mortas.
+
+**O `depends_on` só conta no arranque.** Decide a ordem pela qual os contentores são criados. Não faz nada
+se a base de dados falhar mais tarde: isso é tratado pela própria aplicação (etapa 5) e, para contentores
+que terminam, por uma política de restart, que é a próxima parte desta etapa.
+
+#### Resolução de problemas
+
+**Um contentor que "desapareceu".** Depois de acrescentar o healthcheck ao `app`, mas ainda sem a
+dependência no `web`, o `docker compose ps` só mostrava o `db` e o `app`. Sem `-a`, esconde os contentores
+parados, e o `docker compose ps -a` mostrou o `web` com `Exited (1)`, pela mesma razão de ordem de arranque.

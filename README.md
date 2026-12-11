@@ -1,5 +1,7 @@
 # 3-Tier Web Infrastructure: Nginx, Tomcat and PostgreSQL
 
+[![CI](https://github.com/cib3rx121/3tier-web-infra/actions/workflows/ci.yml/badge.svg)](https://github.com/cib3rx121/3tier-web-infra/actions/workflows/ci.yml)
+
 **English** | [Português](README.pt.md)
 
 A containerized three-tier setup for a Java web application, built with Docker.
@@ -51,7 +53,7 @@ flowchart LR
 - [x] Put Nginx in front of Tomcat as a reverse proxy
 - [x] Hardening: hidden server versions, separate frontend and backend networks, health checks and
   startup order, restart policy, non-root Tomcat, least-privilege database user
-- [ ] CI pipeline with automated smoke tests
+- [x] CI pipeline with automated smoke tests
 
 ## Requirements
 
@@ -98,3 +100,18 @@ network.
 
 `docker compose down` stops and removes the containers but keeps the database volume.
 `docker compose down -v` also deletes the volume, and with it all the data.
+
+## Tests
+
+`tests/smoke.sh` checks the running stack: that the endpoints work, and that the hardening is still in
+place (hidden server versions, network isolation, Tomcat not running as root, and a database user that
+cannot delete data). With the stack running:
+
+```
+./tests/smoke.sh
+```
+
+GitHub Actions runs the same script on every push and pull request to `main`
+([.github/workflows/ci.yml](.github/workflows/ci.yml)): it builds the whole stack on a clean Ubuntu
+machine, waits for the health checks to pass, runs the tests and prints the container logs if anything
+fails.

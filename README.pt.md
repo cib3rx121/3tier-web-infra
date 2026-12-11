@@ -1,5 +1,7 @@
 # Infraestrutura Web em 3 Camadas: Nginx, Tomcat e PostgreSQL
 
+[![CI](https://github.com/cib3rx121/3tier-web-infra/actions/workflows/ci.yml/badge.svg)](https://github.com/cib3rx121/3tier-web-infra/actions/workflows/ci.yml)
+
 [English](README.md) | **Português**
 
 Uma infraestrutura de três camadas para uma aplicação web em Java, em contentores Docker.
@@ -51,7 +53,7 @@ flowchart LR
 - [x] Colocar o Nginx à frente do Tomcat como reverse proxy
 - [x] Hardening: versões dos servidores escondidas, redes frontend e backend separadas, healthchecks e
   ordem de arranque, política de restart, Tomcat sem root, utilizador da base de dados com privilégios mínimos
-- [ ] Pipeline de CI com testes automáticos
+- [x] Pipeline de CI com testes automáticos
 
 ## Requisitos
 
@@ -98,3 +100,18 @@ Só o porto 8080 está publicado no host. O Tomcat e o PostgreSQL só são acess
 
 `docker compose down` para e remove os contentores, mas mantém o volume da base de dados.
 `docker compose down -v` apaga também o volume e, com ele, todos os dados.
+
+## Testes
+
+O `tests/smoke.sh` verifica a stack em execução: que os endpoints funcionam e que o hardening continua
+em vigor (versões dos servidores escondidas, isolamento das redes, Tomcat sem root e um utilizador da
+base de dados que não consegue apagar dados). Com a stack a correr:
+
+```
+./tests/smoke.sh
+```
+
+O GitHub Actions corre o mesmo script a cada push e pull request para o `main`
+([.github/workflows/ci.yml](.github/workflows/ci.yml)): constrói a stack completa numa máquina Ubuntu
+limpa, espera que os healthchecks passem, corre os testes e mostra os logs dos contentores se alguma
+coisa falhar.

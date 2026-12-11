@@ -1152,3 +1152,101 @@ in passwords unless the value is single-quoted.
 
 The last one comes from a change in PostgreSQL 15: ordinary roles can no longer create objects in the
 `public` schema by default.
+
+## Step 8: Continuous integration with GitHub Actions
+
+Until now I tested every change by hand: bring the stack up, call the endpoints, check the logs. That
+depends on remembering to do it, it runs on a machine that already has images, caches and an `.env`
+file, and nobody visiting the repository can see that it was done. Continuous integration solves the
+three problems: on every push, a clean machine builds the project and runs the tests the same way, and
+the result is public.
+
+I had no experience with CI, so the AI assistant first explained the concepts and how GitHub Actions
+works. At my request, it then wrote the test script and the workflow and showed them to me for review. I
+pushed the changes and followed the run in the Actions tab, which passed on the first attempt.
+
+### What I did
+
+1. Added `tests/smoke.sh`, a script that tests the running stack and exits with 1 if any test fails.
+2. Added the workflow `.github/workflows/ci.yml`:
+
+   ```yaml
+   on:
+     push:
+       branches: [main]
+     pull_request:
+       branches: [main]
+
+   permissions:
+     contents: read
+
+   jobs:
+     smoke-test:
+       runs-on: ubuntu-latest
+       timeout-minutes: 15
+       steps:
+         - uses: actions/checkout@v7
+         - run: cp .env.example .env
+         - run: docker compose config --quiet
+         - run: docker compose up -d --build --wait --wait-timeout 180
+         - run: docker compose ps -a
+         - run: ./tests/smoke.sh
+         - if: failure()
+           run: docker compose logs
+         - if: always()
+           run: docker compose down -v
+   ```
+
+3. Pushed, checked that the run was green, and added the status badge to both READMEs.
+
+### What I learned
+
+**The GitHub Actions vocabulary.**
+
+| Concept | Meaning | Here |
+|---------|---------|------|
+| Workflow | a YAML file in `.github/workflows/`; any YAML file there is picked up | `ci.yml` |
+| Event | what starts the workflow (`on:`) | a push or pull request to `main` |
+| Runner | the machine it runs on, a fresh VM for every run, destroyed afterwards | `ubuntu-latest`, which already has Docker and Compose |
+| Job | a group of steps that run on the same runner | `smoke-test` |
+| Step | one command (`run:`) or one ready-made action (`uses:`) | checkout, `.env`, `up`, tests, `down` |
+| Action | a reusable step written by others, like a library | `actions/checkout`, which copies the repository into the empty VM |
+
+**The exit code decides again.** A step that ends with a non-zero code fails the job, the same rule as
+the health checks. Without an `if:`, a step only runs when every step before it passed, so a failed `up`
+skips the tests. `if: failure()` runs only after a failure, which is where the container logs are
+printed, and `if: always()` runs in every case.
+
+**CI has no `.env`.** The real one never leaves my machine, and with `${...:?}` in the Compose file the
+stack refuses to start without it. Copying `.env.example` is enough on a throwaway runner, and it turns
+CI into a check on the example file too: a variable added to Compose but forgotten in `.env.example`
+breaks the build.
+
+**`--wait` uses the health checks from step 7.** `docker compose up --wait` returns once the services are
+healthy and fails if one becomes unhealthy, so the tests never start against a stack that is still
+booting.
+
+**Least privilege applies to CI as well.** By default the workflow gets a token with several permissions
+on the repository. `permissions: contents: read` limits it to reading the code, which is all it needs.
+`timeout-minutes: 15` stops a stuck run long before the default limit of 6 hours.
+
+**Testing the hardening, not only the features.** The script has two groups of tests. The functional ones
+check the landing page, `/health`, and adding and listing a note. The hardening ones check that the server
+versions stay hidden, that Nginx cannot reach the database, that Tomcat does not run as root, and that
+the application's database user cannot delete data. If a future change undoes part of step 7 by
+accident, CI turns red.
+
+**Negative tests need a positive partner.** A test that proves something is impossible can pass for the
+wrong reason: "Nginx cannot reach the database" would also pass if the Nginx container were stopped. So
+each negative test has a positive one beside it ("Nginx can reach Tomcat", "the app user can read notes"),
+and the `DELETE` test checks that the error is `permission denied` rather than a login failure. Running the
+script against a wrong port confirmed that it fails and exits with 1.
+
+**The same script runs locally and in CI.** The workflow only says when and where; the tests live in the
+script, so `./tests/smoke.sh` in my terminal shows exactly what CI will see.
+
+**Every run starts from zero.** Since the runner is destroyed after each run, every build downloads the
+images and the Maven dependencies again. GitHub Actions has a cache stored outside the VM that could keep
+the Maven dependencies and Docker layers between runs. I left it out on purpose: it complicates the
+workflow, a couple of minutes per run is acceptable here, and a build from scratch proves the project
+works on a machine with nothing on it.

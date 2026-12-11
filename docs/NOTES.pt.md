@@ -1186,3 +1186,102 @@ evitar os dois nas passwords, a não ser que o valor esteja entre plicas.
 
 O último resultado vem de uma mudança no PostgreSQL 15: por defeito, os utilizadores comuns deixaram de
 poder criar objetos no schema `public`.
+
+## Etapa 8: Integração contínua com GitHub Actions
+
+Até agora testava cada alteração à mão: arrancar a stack, chamar os endpoints, ver os logs. Isso depende
+de me lembrar de o fazer, corre numa máquina que já tem imagens, caches e um ficheiro `.env`, e ninguém
+que visite o repositório consegue ver que foi feito. A integração contínua resolve os três problemas: a
+cada push, uma máquina limpa constrói o projeto e corre os testes sempre da mesma forma, e o resultado é
+público.
+
+Não tinha experiência com CI, por isso o assistente de IA começou por explicar os conceitos e como
+funciona o GitHub Actions. A meu pedido, escreveu depois o script de testes e o workflow e mostrou-mos para
+eu rever. Fui eu que fiz o push e acompanhei a execução no separador Actions, que passou à primeira.
+
+### O que fiz
+
+1. Acrescentei o `tests/smoke.sh`, um script que testa a stack em execução e termina com 1 se algum teste
+   falhar.
+2. Acrescentei o workflow `.github/workflows/ci.yml`:
+
+   ```yaml
+   on:
+     push:
+       branches: [main]
+     pull_request:
+       branches: [main]
+
+   permissions:
+     contents: read
+
+   jobs:
+     smoke-test:
+       runs-on: ubuntu-latest
+       timeout-minutes: 15
+       steps:
+         - uses: actions/checkout@v7
+         - run: cp .env.example .env
+         - run: docker compose config --quiet
+         - run: docker compose up -d --build --wait --wait-timeout 180
+         - run: docker compose ps -a
+         - run: ./tests/smoke.sh
+         - if: failure()
+           run: docker compose logs
+         - if: always()
+           run: docker compose down -v
+   ```
+
+3. Fiz push, verifiquei que a execução ficou verde e acrescentei o badge de estado aos dois READMEs.
+
+### O que aprendi
+
+**O vocabulário do GitHub Actions.**
+
+| Conceito | Significado | Aqui |
+|----------|-------------|------|
+| Workflow | um ficheiro YAML em `.github/workflows/`; qualquer ficheiro YAML lá é reconhecido | `ci.yml` |
+| Evento | o que faz o workflow arrancar (`on:`) | um push ou pull request para o `main` |
+| Runner | a máquina onde corre, uma VM nova em cada execução, destruída no fim | `ubuntu-latest`, que já traz Docker e Compose |
+| Job | um conjunto de steps que correm no mesmo runner | `smoke-test` |
+| Step | um comando (`run:`) ou uma action pronta (`uses:`) | checkout, `.env`, `up`, testes, `down` |
+| Action | um step reutilizável escrito por outros, como uma biblioteca | `actions/checkout`, que copia o repositório para a VM vazia |
+
+**Mais uma vez, é o código de saída que decide.** Um step que termina com um código diferente de zero faz
+o job falhar, a mesma regra dos healthchecks. Sem `if:`, um step só corre se todos os anteriores tiverem
+passado, por isso um `up` que falhe salta os testes. O `if: failure()` só corre depois de uma falha, e é
+aí que se mostram os logs dos contentores; o `if: always()` corre em qualquer caso.
+
+**O CI não tem `.env`.** O verdadeiro nunca sai da minha máquina, e com o `${...:?}` no ficheiro do Compose
+a stack recusa-se a arrancar sem ele. Copiar o `.env.example` chega numa máquina descartável, e transforma
+o CI também numa verificação do ficheiro de exemplo: uma variável acrescentada ao Compose mas esquecida no
+`.env.example` parte o build.
+
+**O `--wait` usa os healthchecks da etapa 7.** O `docker compose up --wait` só termina quando os serviços
+estão saudáveis e falha se algum ficar `unhealthy`, por isso os testes nunca começam contra uma stack que
+ainda está a arrancar.
+
+**O menor privilégio também se aplica ao CI.** Por defeito, o workflow recebe um token com várias
+permissões sobre o repositório. O `permissions: contents: read` limita-o a ler o código, que é tudo o que
+precisa. O `timeout-minutes: 15` para uma execução pendurada muito antes do limite por defeito de 6 horas.
+
+**Testar o hardening, e não só as funcionalidades.** O script tem dois grupos de testes. Os funcionais
+verificam a página inicial, o `/health` e acrescentar e listar uma nota. Os de hardening verificam que as
+versões dos servidores continuam escondidas, que o Nginx não chega à base de dados, que o Tomcat não corre
+como root e que o utilizador da aplicação na base de dados não consegue apagar dados. Se uma alteração
+futura desfizer sem querer parte da etapa 7, o CI fica vermelho.
+
+**Os testes negativos precisam de um par positivo.** Um teste que prova que algo é impossível pode passar
+pelo motivo errado: "o Nginx não chega à base de dados" também passaria se o contentor do Nginx estivesse
+parado. Por isso, cada teste negativo tem um positivo ao lado ("o Nginx chega ao Tomcat", "o utilizador da
+aplicação consegue ler as notas"), e o teste do `DELETE` verifica que o erro é `permission denied` e não
+uma falha de login. Correr o script contra um porto errado confirmou que falha e termina com 1.
+
+**O mesmo script corre localmente e no CI.** O workflow só diz quando e onde; os testes estão no script,
+por isso o `./tests/smoke.sh` no meu terminal mostra exatamente o que o CI vai ver.
+
+**Cada execução começa do zero.** Como o runner é destruído no fim de cada execução, cada build volta a
+descarregar as imagens e as dependências do Maven. O GitHub Actions tem uma cache guardada fora da VM que
+poderia manter as dependências do Maven e as camadas do Docker entre execuções. Deixei-a de fora de
+propósito: complica o workflow, uns minutos por execução são aceitáveis aqui, e um build do zero prova que
+o projeto funciona numa máquina sem nada.

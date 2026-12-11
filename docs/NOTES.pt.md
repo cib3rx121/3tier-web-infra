@@ -782,3 +782,96 @@ automáticos.
 ficheiro. Alguns editores gravam escrevendo um ficheiro novo e trocando-o pelo antigo, o que lhe dá um
 inode novo, enquanto o contentor continua a ver o antigo. Reiniciar o contentor com
 `docker compose restart web` aplica a alteração em qualquer caso.
+
+### Separar as redes
+
+Até agora, os três contentores partilhavam a rede `default` do projeto, por isso todos chegavam a todos.
+Um teste rápido mostrou o problema:
+
+```
+$ docker compose exec web nc -zv db 5432
+db (172.18.0.4:5432) open
+```
+
+O Nginx não tem razão nenhuma para falar com a base de dados. Além disso, é o único contentor exposto ao
+exterior, por isso, se alguma vez fosse comprometido, daria a um atacante um caminho direto para o
+PostgreSQL.
+
+Fui eu que escrevi a configuração das redes, com orientação sobre o desenho.
+
+#### O que fiz
+
+1. Declarei duas redes ao nível de topo do `docker-compose.yml`, com a `backend` interna:
+
+   ```yaml
+   networks:
+     frontend:
+
+     backend:
+       internal: true
+   ```
+
+2. Liguei cada serviço apenas às redes de que precisa:
+
+   | Serviço | `frontend` | `backend` |
+   |---------|:----------:|:---------:|
+   | `web`   | sim        | não       |
+   | `app`   | sim        | sim       |
+   | `db`    | não        | sim       |
+
+3. Recriei a stack e testei o isolamento.
+
+#### O que aprendi
+
+**Escolher que serviço faz a ponte entre as redes.** A minha primeira ideia foi pôr o Nginx nas duas redes
+e a aplicação e a base de dados na `backend`. Isso voltaria a pôr o Nginx na mesma rede que a base de
+dados, que é exatamente o que este passo elimina. A ponte deve ser o componente que precisa mesmo dos
+dois lados: o Tomcat recebe pedidos do Nginx e guarda dados no PostgreSQL, enquanto o Nginx nunca fala
+com a base de dados. A camada mais exposta deve ser também a que tem menos ligações.
+
+**Estar em duas redes não encaminha tráfego entre elas.** Um contentor não é um router, por isso o Docker
+não passa tráfego da `frontend` para a `backend` através do Tomcat. Para chegar à base de dados a partir
+do Nginx, seria preciso primeiro conseguir executar código dentro do contentor do Tomcat.
+
+**As redes e os portos publicados são mecanismos separados.** Estar numa rede decide que contentores
+falam entre si. Ser acessível a partir do host depende apenas do `ports:`. O Tomcat está nas duas redes,
+mas não tem `ports:`, por isso continua invisível fora do Docker.
+
+**O que faz o `internal: true`.** Uma rede interna não tem gateway, por isso os contentores que só estão
+nela não chegam à internet, e nada fora do Docker lhes chega. A rede `frontend` não pode ser interna,
+porque é por ela que chega o tráfego do porto 8080 publicado. Um efeito secundário é que o Tomcat, por
+estar na `frontend`, continua a poder abrir ligações de saída para a internet. Bloquear isso exigiria
+filtragem do tráfego de saída, o que sai do âmbito deste projeto.
+
+**O que os testes mostraram.**
+
+| Teste | Resultado | Significado |
+|-------|-----------|-------------|
+| `web`: `nc -zv db 5432` | `nc: bad address 'db'` | O Nginx nem consegue resolver o nome |
+| `db`: `ping 1.1.1.1` | `Network unreachable` | A rede interna não tem caminho para fora |
+| `app`: `getent hosts db` | `172.20.0.3 db` | A ponte continua a funcionar |
+| `curl localhost:8080/health` | `OK` | A stack funciona de ponta a ponta |
+
+O `nc` não falhou por timeout: o DNS do Docker só responde pelos contentores que partilham uma rede com
+quem pergunta, por isso, para o Nginx, o nome `db` simplesmente deixou de existir. O `ping` falhou de
+imediato porque um contentor que só está numa rede interna não tem rota por defeito, e o kernel recusa-se
+a enviar o pacote.
+
+**Declarar uma rede, por si só, não faz nada.** O Compose só cria uma rede quando algum serviço a usa, e
+assim que um serviço tem a sua própria lista `networks:`, deixa de estar ligado à `default`. É por isso
+que a chave teve de ser acrescentada aos três serviços ao mesmo tempo.
+
+#### Resolução de problemas
+
+**O Nginx terminou ao arrancar.** Depois de recriar a stack, o contentor `web` parou com
+`[emerg] host not found in upstream "app"`. O output do `up` mostrou porquê: o `web` arrancou aos 0,5 s e
+o `app` aos 0,8 s. O Nginx resolve os nomes do `proxy_pass` quando arranca e, como o contentor do `app`
+ainda não existia, o DNS do Docker não tinha resposta. Antes funcionava apenas porque os contentores
+arrancavam, por acaso, por uma ordem favorável: o Compose não garante nenhuma ordem de arranque a não ser
+que lha indiquem com `depends_on`, que é a próxima parte desta etapa. Voltar a correr
+`docker compose up -d` arrancou o Nginx, porque o Tomcat já estava a correr.
+
+**Uma rede órfã.** O `docker network ls` continuava a mostrar a `3tier-web-infra_default` depois do
+`docker compose down`. O `down` só remove as redes descritas no ficheiro atual e a `default` já lá não
+estava, por isso o Compose deixou-a para trás. Não tinha contentores ligados, por isso removi-a com
+`docker network rm`. Se tivesse corrido o `down` antes de alterar o ficheiro, ela teria sido removida.

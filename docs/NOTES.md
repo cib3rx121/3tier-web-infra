@@ -754,3 +754,95 @@ still worth doing, because it costs nothing and makes automated scanning less ef
 editors save by writing a new file and renaming it over the old one, which gives it a new inode, while
 the container keeps seeing the old one. Restarting the container with `docker compose restart web`
 picks up the change in any case.
+
+### Separating the networks
+
+Until now all three containers shared the project's `default` network, so every container could reach
+every other one. A quick test showed the problem:
+
+```
+$ docker compose exec web nc -zv db 5432
+db (172.18.0.4:5432) open
+```
+
+Nginx has no reason to talk to the database. It is also the only container exposed to the outside, so
+if it were ever compromised, it would give an attacker a direct path to PostgreSQL.
+
+I wrote the network configuration myself, with guidance on the design.
+
+#### What I did
+
+1. Declared two networks at the top level of `docker-compose.yml`, making `backend` internal:
+
+   ```yaml
+   networks:
+     frontend:
+
+     backend:
+       internal: true
+   ```
+
+2. Connected each service only to the networks it needs:
+
+   | Service | `frontend` | `backend` |
+   |---------|:----------:|:---------:|
+   | `web`   | yes        | no        |
+   | `app`   | yes        | yes       |
+   | `db`    | no         | yes       |
+
+3. Recreated the stack and tested the isolation.
+
+#### What I learned
+
+**Choosing which service bridges the networks.** My first idea was to put Nginx on both networks and the
+application and database on `backend`. That would have put Nginx back on the same network as the
+database, which is exactly what this step removes. The bridge should be the component that genuinely
+needs both sides: Tomcat receives requests from Nginx and stores data in PostgreSQL, while Nginx never
+talks to the database. The most exposed tier should also be the one with the fewest connections.
+
+**Being on two networks does not route between them.** A container is not a router, so Docker does not
+forward traffic from `frontend` to `backend` through Tomcat. Reaching the database from Nginx would
+require first running code inside the Tomcat container.
+
+**Networks and published ports are separate mechanisms.** Being on a network decides which containers can
+talk to each other. Being reachable from the host depends only on `ports:`. Tomcat is on both networks
+but has no `ports:` entry, so it is still invisible from outside Docker.
+
+**What `internal: true` does.** An internal network has no gateway, so containers that are only on it
+cannot reach the internet, and nothing outside Docker can reach them. The `frontend` network cannot be
+internal, because the traffic from the published port 8080 arrives through it. A side effect is that
+Tomcat, being on `frontend`, can still open outgoing connections to the internet. Blocking that would
+need egress filtering, which is beyond the scope of this project.
+
+**What the tests showed.**
+
+| Test | Result | Meaning |
+|------|--------|---------|
+| `web`: `nc -zv db 5432` | `nc: bad address 'db'` | Nginx cannot even resolve the name |
+| `db`: `ping 1.1.1.1` | `Network unreachable` | The internal network has no route out |
+| `app`: `getent hosts db` | `172.20.0.3 db` | The bridge still works |
+| `curl localhost:8080/health` | `OK` | The whole stack works end to end |
+
+The `nc` test did not time out: Docker's DNS only answers for containers that share a network with the
+one asking, so for Nginx the name `db` simply does not exist anymore. The `ping` failed immediately
+because a container that is only on an internal network has no default route, so the kernel refuses to
+send the packet.
+
+**Declaring a network does nothing by itself.** Compose only creates a network once a service uses it,
+and as soon as a service lists its own `networks:`, it is no longer connected to `default`. That is why
+the key had to be added to all three services at once.
+
+#### Troubleshooting
+
+**Nginx exited on startup.** After recreating the stack, the `web` container stopped with
+`[emerg] host not found in upstream "app"`. The output of `up` showed why: `web` started at 0.5 s and
+`app` at 0.8 s. Nginx resolves the names in `proxy_pass` when it starts, and since the `app` container
+did not exist yet, Docker's DNS had no answer. It had worked before only because the containers happened
+to start in a favourable order: Compose does not guarantee any startup order unless it is told with
+`depends_on`, which is the next part of this step. Running `docker compose up -d` again started Nginx,
+since Tomcat was already running.
+
+**An orphaned network.** `docker network ls` still showed `3tier-web-infra_default` after
+`docker compose down`. `down` only removes the networks described in the current file, and `default` was
+no longer there, so Compose left it behind. It had no containers attached, so I removed it with
+`docker network rm`. Running `down` before editing the file would have removed it.

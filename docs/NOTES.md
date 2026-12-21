@@ -1622,3 +1622,40 @@ minute, which is what the request and transaction panels use.
 
 **What the status panels mean.** `nginx_up` and `pg_up` say whether the exporter can reach its service,
 which is more useful than `up`, which only says whether Prometheus can reach the exporter.
+
+### Testing the monitoring
+
+The CI pipeline already starts the whole stack, including Prometheus and Grafana, so the monitoring should be
+tested there too, in the same way as the hardening of step 7. The AI assistant wrote the new tests in
+`tests/smoke.sh`, in a new "Monitoring" group of ten, and I checked that they pass on my stack.
+
+| Test | What it protects |
+|------|------------------|
+| all Prometheus targets are up | the three jobs (Prometheus, Nginx, PostgreSQL) are being scraped |
+| Nginx and PostgreSQL metrics are collected | `nginx_up` and `pg_up` are 1, and real series exist |
+| Grafana has the dashboard | the provisioned dashboard was found by Grafana |
+| Prometheus and Grafana are published on localhost only | the ports stay closed to the network |
+| the exporters are not published | the exporters are reachable only through the Docker network |
+| Prometheus cannot reach Nginx or the database directly | the network isolation survives the new services |
+| the exporter's database user can read statistics but not `notes` | `pg_monitor` stays limited to statistics |
+
+**Retrying instead of waiting.** `docker compose up --wait` only waits for services that have a health
+check, and Prometheus and the exporters have none. Right after startup, Prometheus may have scraped the
+PostgreSQL exporter before it was ready, and it would only try again 15 seconds later. The tests that depend
+on collected data therefore retry every 3 seconds for up to a minute, and fail only if the condition never
+becomes true. The checks that read a fixed fact, such as which ports are published, run once.
+
+**Each negative test checks the reason.** "Prometheus cannot reach the database" passes only if the error is
+`bad address`, a name that does not resolve, and not any failure at all. The exporter's `permission denied`
+test is the same: it proves the role is restricted and not that the login failed.
+
+**Port checks without parsing JSON.** `docker compose port <service> <port>` prints the published address, such
+as `127.0.0.1:9090`, or `:0` when nothing is published, so a single `grep` on the address verifies both the
+loopback binding and the absence of a published port.
+
+**The password is not shown.** The Grafana test reads the administrator password from `.env` and hands it to
+`curl` through its configuration on standard input, so it never appears in the process list or in the CI
+log.
+
+**Cost.** With four more images to download, the CI run took 1 minute and 12 seconds, well below the 15-minute
+limit of the job.

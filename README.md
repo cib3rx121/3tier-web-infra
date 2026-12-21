@@ -21,6 +21,19 @@ flowchart LR
     db[("Tier 3: PostgreSQL<br/>persistent volume")]
     proxy -->|"frontend network"| app
     app -->|"backend network (internal)"| db
+
+    subgraph mon["monitoring network"]
+        prom["Prometheus"]
+        graf["Grafana"]
+    end
+    nginxexp["nginx-exporter"]
+    pgexp["postgres-exporter"]
+    prom --> nginxexp
+    prom --> pgexp
+    graf --> prom
+    nginxexp -.->|"stub_status"| proxy
+    pgexp -.->|"pg_monitor role"| db
+    admin([Admin]) -->|"localhost only"| graf
 ```
 
 | Tier         | Technology | Role                                            |
@@ -54,7 +67,7 @@ flowchart LR
 - [x] Hardening: hidden server versions, separate frontend and backend networks, health checks and
   startup order, restart policy, non-root Tomcat, least-privilege database user
 - [x] CI pipeline with automated smoke tests
-- [ ] Monitoring with Prometheus and Grafana
+- [x] Monitoring with Prometheus and Grafana
 - [ ] Firewall: host rules for published ports and rate limiting in Nginx
 
 ## Requirements
@@ -113,17 +126,22 @@ separate `monitoring` network, so they never need access to the application or d
 |------------|-------------------------|-------------------------------------------------------------|
 | Prometheus | `http://localhost:9090` | Scrapes metrics every 15 seconds and stores them as time series |
 | Grafana    | `http://localhost:3000` | Draws the data; log in as `admin` with `GRAFANA_ADMIN_PASSWORD` |
+| Exporters  | internal only           | `nginx-exporter` and `postgres-exporter` turn Nginx and PostgreSQL stats into metrics |
 
 Both ports are published on `127.0.0.1` only, so they open from the host machine and not from the
 network. The Prometheus data source is provisioned from `monitoring/grafana/datasources.yml`, so Grafana
-works as soon as it starts. The configuration of each piece is explained in
-[docs/NOTES.md](docs/NOTES.md).
+works as soon as it starts, and the "3-Tier Stack Overview" dashboard is loaded from
+`monitoring/grafana/dashboards/`: service status, Nginx requests and connections, and PostgreSQL
+connections and transactions. Prometheus reaches Nginx and PostgreSQL only through the exporters, which
+have their own database role (`pg_monitor`, statistics only), so the isolation between the networks is
+unchanged. The configuration of each piece is explained in [docs/NOTES.md](docs/NOTES.md).
 
 ## Tests
 
-`tests/smoke.sh` checks the running stack: that the endpoints work, and that the hardening is still in
-place (hidden server versions, network isolation, Tomcat not running as root, and a database user that
-cannot delete data). With the stack running:
+`tests/smoke.sh` checks the running stack: that the endpoints work, that the hardening is still in place
+(hidden server versions, network isolation, Tomcat not running as root, and a database user that cannot
+delete data), and that monitoring works (all Prometheus targets up, the dashboard loaded, Prometheus unable
+to reach Nginx or the database directly, and the monitoring ports closed to the network). With the stack running:
 
 ```
 ./tests/smoke.sh

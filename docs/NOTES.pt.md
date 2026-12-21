@@ -1661,3 +1661,41 @@ uma linha a subir que diz pouco. O `rate(metrica[1m])` transforma-o num valor po
 
 **O que dizem os painéis de estado.** O `nginx_up` e o `pg_up` indicam se o exporter consegue chegar ao
 serviço dele, o que é mais útil do que o `up`, que só indica se o Prometheus chega ao exporter.
+
+### Testar a monitorização
+
+O pipeline de CI já arranca a stack inteira, incluindo o Prometheus e o Grafana, por isso a monitorização
+deve ser testada lá também, da mesma forma que o hardening da etapa 7. O assistente de IA escreveu os testes
+novos no `tests/smoke.sh`, num grupo "Monitoring" de dez, e eu verifiquei que passam na minha stack.
+
+| Teste | O que protege |
+|-------|---------------|
+| todos os alvos do Prometheus estão ativos | os três jobs (Prometheus, Nginx, PostgreSQL) estão a ser recolhidos |
+| as métricas do Nginx e do PostgreSQL são recolhidas | o `nginx_up` e o `pg_up` valem 1, e existem séries reais |
+| o Grafana tem o dashboard | o dashboard do provisioning foi encontrado pelo Grafana |
+| o Prometheus e o Grafana só estão publicados em localhost | os portos continuam fechados à rede |
+| os exporters não estão publicados | só são acessíveis através da rede Docker |
+| o Prometheus não chega diretamente ao Nginx nem à base de dados | o isolamento das redes sobrevive aos serviços novos |
+| o utilizador do exporter lê estatísticas mas não a `notes` | o `pg_monitor` continua limitado às estatísticas |
+
+**Tentar de novo em vez de esperar.** O `docker compose up --wait` só espera por serviços que tenham
+healthcheck, e o Prometheus e os exporters não têm. Logo a seguir ao arranque, o Prometheus pode ter feito a
+recolha do exporter do PostgreSQL antes de ele estar pronto, e só voltaria a tentar 15 segundos depois. Os
+testes que dependem de dados recolhidos tentam por isso de 3 em 3 segundos durante até um minuto, e só
+falham se a condição nunca se verificar. As verificações de um facto fixo, como os portos publicados, correm
+uma vez.
+
+**Cada teste negativo verifica o motivo.** "O Prometheus não chega à base de dados" só passa se o erro for
+`bad address`, um nome que não se resolve, e não uma falha qualquer. O teste do `permission denied` do
+exporter é igual: prova que a role é restrita e não que o login falhou.
+
+**Verificar portos sem ler JSON.** O `docker compose port <serviço> <porto>` mostra o endereço publicado, como
+`127.0.0.1:9090`, ou `:0` quando nada está publicado, por isso um único `grep` ao endereço verifica tanto
+a ligação ao loopback como a ausência de um porto publicado.
+
+**A password não aparece.** O teste do Grafana lê a password do administrador do `.env` e entrega-a ao
+`curl` através da configuração dele no standard input, por isso nunca aparece na lista de processos nem no
+log do CI.
+
+**Custo.** Com mais quatro imagens a descarregar, a execução do CI demorou 1 minuto e 12 segundos, muito
+abaixo do limite de 15 minutos do job.

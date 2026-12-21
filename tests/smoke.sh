@@ -1,5 +1,6 @@
 #!/bin/sh
-# Smoke tests for the running stack: the endpoints work, and the hardening from step 7 is still in place.
+# Smoke tests for the running stack: the endpoints work, the hardening from step 7 is still in place,
+# and the monitoring stack from step 9 is collecting data.
 # Run from the repository root once the stack is up:
 #   docker compose up -d --wait
 #   ./tests/smoke.sh
@@ -18,6 +19,24 @@ check() {
         echo "FAIL  $description"
         failures=$((failures + 1))
     fi
+}
+
+# The monitoring services have no health check, so right after "docker compose up --wait" Prometheus may
+# not have scraped every target yet. These tests retry for up to a minute before failing.
+check_eventually() {
+    description=$1
+    shift
+    attempt=0
+    while [ "$attempt" -lt 20 ]; do
+        if "$@" >/dev/null 2>&1; then
+            echo "PASS  $description"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 3
+    done
+    echo "FAIL  $description"
+    failures=$((failures + 1))
 }
 
 # --- Functional tests -------------------------------------------------------------------------
@@ -80,6 +99,72 @@ app_user_cannot_delete_notes() {
     sql_as_app_user "DELETE FROM notes" 2>&1 | grep -q "permission denied"
 }
 
+# --- Monitoring tests -------------------------------------------------------------------------
+
+PROMETHEUS_URL="${PROMETHEUS_URL:-http://localhost:9090}"
+GRAFANA_URL="${GRAFANA_URL:-http://localhost:3000}"
+
+# Prints the value of the first series of a PromQL query, or nothing if the query returns no series.
+prom_query() {
+    curl -fsS -G "$PROMETHEUS_URL/api/v1/query" --data-urlencode "query=$1" |
+        python3 -c 'import sys, json
+result = json.load(sys.stdin)["data"]["result"]
+print(result[0]["value"][1] if result else "")'
+}
+
+all_targets_are_up() {
+    [ "$(prom_query 'count(up)')" = "3" ] && [ -z "$(prom_query 'count(up == 0)')" ]
+}
+
+nginx_metrics_are_collected() {
+    [ "$(prom_query 'nginx_up')" = "1" ] && [ -n "$(prom_query 'nginx_http_requests_total')" ]
+}
+
+postgres_metrics_are_collected() {
+    [ "$(prom_query 'pg_up')" = "1" ] && [ -n "$(prom_query 'pg_stat_database_numbackends{datname="dbapp"}')" ]
+}
+
+# The password is passed to curl through its config on stdin, so it never shows up in the process list.
+grafana_has_the_dashboard() {
+    password=$(grep '^GRAFANA_ADMIN_PASSWORD=' .env | cut -d= -f2-)
+    printf 'user = "admin:%s"\n' "$password" |
+        curl -fsS -K - "$GRAFANA_URL/api/search" | grep -q '"uid":"stack-overview"'
+}
+
+# The failure must be a name that does not resolve, not some unrelated error.
+prometheus_cannot_reach_nginx() {
+    docker compose exec -T prometheus wget -qO- -T 2 http://web:8081/stub_status 2>&1 | grep -q "bad address"
+}
+
+prometheus_cannot_reach_database() {
+    docker compose exec -T prometheus wget -qO- -T 2 http://db:5432 2>&1 | grep -q "bad address"
+}
+
+# "docker compose port" prints the host address of a published port, or ":0" if there is none.
+monitoring_ports_are_local_only() {
+    docker compose port prometheus 9090 | grep -q '^127\.0\.0\.1:' &&
+        docker compose port grafana 3000 | grep -q '^127\.0\.0\.1:'
+}
+
+exporters_are_not_published() {
+    ! docker compose port nginx-exporter 9113 2>/dev/null | grep -qE ':[1-9][0-9]*$' &&
+        ! docker compose port postgres-exporter 9187 2>/dev/null | grep -qE ':[1-9][0-9]*$'
+}
+
+sql_as_exporter_user() {
+    docker compose exec -T db sh -c \
+        'PGPASSWORD="$EXPORTER_DB_PASSWORD" psql -h "$(hostname -i)" -U "$EXPORTER_DB_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -c "$1"' \
+        sh "$1"
+}
+
+exporter_user_can_read_statistics() {
+    sql_as_exporter_user "SELECT count(*) FROM pg_stat_database"
+}
+
+exporter_user_cannot_read_notes() {
+    sql_as_exporter_user "SELECT * FROM notes" 2>&1 | grep -q "permission denied"
+}
+
 echo "Functional"
 check "landing page is served by Nginx" landing_page_is_served
 check "/health returns OK" health_is_ok
@@ -93,6 +178,18 @@ check "Nginx cannot reach the database" nginx_cannot_reach_database
 check "Tomcat does not run as root" tomcat_is_not_root
 check "app database user can read notes" app_user_can_read_notes
 check "app database user cannot delete notes" app_user_cannot_delete_notes
+
+echo "Monitoring"
+check_eventually "all Prometheus targets are up" all_targets_are_up
+check_eventually "Nginx metrics are collected" nginx_metrics_are_collected
+check_eventually "PostgreSQL metrics are collected" postgres_metrics_are_collected
+check_eventually "Grafana has the dashboard" grafana_has_the_dashboard
+check "Prometheus and Grafana are published on localhost only" monitoring_ports_are_local_only
+check "the exporters are not published" exporters_are_not_published
+check "Prometheus cannot reach Nginx directly" prometheus_cannot_reach_nginx
+check "Prometheus cannot reach the database directly" prometheus_cannot_reach_database
+check "exporter database user can read statistics" exporter_user_can_read_statistics
+check "exporter database user cannot read notes" exporter_user_cannot_read_notes
 
 if [ "$failures" -gt 0 ]; then
     echo "$failures test(s) failed"

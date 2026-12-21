@@ -1250,3 +1250,148 @@ images and the Maven dependencies again. GitHub Actions has a cache stored outsi
 the Maven dependencies and Docker layers between runs. I left it out on purpose: it complicates the
 workflow, a couple of minutes per run is acceptable here, and a build from scratch proves the project
 works on a machine with nothing on it.
+
+## Step 9: Monitoring with Prometheus and Grafana
+
+Until now I knew the stack worked because I tested it by hand, and CI told me it worked at one moment in
+time. Monitoring answers a different question: how the services behave over time, for example how many
+requests Nginx is handling or how many connections the database has open. This step adds Prometheus to
+collect the numbers and Grafana to show them, one piece at a time, testing each before the next.
+
+I wrote the Compose services and the configuration files. The AI assistant explained the concepts, gave me
+the structure of each file, looked up the current image versions, validated my files and found an
+indentation error in one of them.
+
+### The design
+
+```
+nginx (stub_status) <── nginx-exporter ──┐
+                                         ├── prometheus <── grafana
+db (pg_monitor role) <── postgres-exporter ┘
+```
+
+Prometheus lives on its own `monitoring` network and nowhere else. Each exporter will join the network of
+the service it observes and the `monitoring` network, so Prometheus can read the exporter without ever
+reaching the database or Nginx directly. This keeps the isolation from step 7: Prometheus sees the
+exporters, not the services behind them.
+
+All the images are pinned to the versions that were current when I built this, after looking them up on
+Docker Hub rather than using `latest`: `prom/prometheus:v3.17.0` and `grafana/grafana:13.3.3`.
+
+### Prometheus
+
+#### What I did
+
+1. Declared a `monitoring` network and a `prometheusdata` volume in `docker-compose.yml`.
+2. Wrote `monitoring/prometheus.yml`:
+
+   ```yaml
+   global:
+     scrape_interval: 15s
+
+   scrape_configs:
+     - job_name: prometheus
+       static_configs:
+         - targets: ["localhost:9090"]
+   ```
+
+3. Added a `prometheus` service that mounts that file read-only at `/etc/prometheus/prometheus.yml`, keeps
+   its data in the `prometheusdata` volume at `/prometheus`, joins only `monitoring`, and publishes its
+   port as `127.0.0.1:9090:9090`.
+4. Started it and checked **Status, Target health** at `http://localhost:9090`, where the target showed
+   `UP`, and queried the `up` metric, which returned `1`.
+
+#### What I learned
+
+**The vocabulary.** A metric is a named number that changes over time, such as `nginx_connections_active`.
+A service can publish its metrics as plain text at a path like `/metrics`. A target is an address
+Prometheus collects them from, and every 15 seconds it makes a `GET` request to each one (a scrape) and
+stores the values with a timestamp in its own time-series database. This is the pull model: Prometheus
+fetches the data, and the services do not need to know it exists. A job is a group of targets with the
+same role. An exporter is a small program that translates a service that does not speak this format, such
+as Nginx or PostgreSQL, into one that does.
+
+**`localhost` means "this container".** Inside the Prometheus container, `localhost:9090` is Prometheus
+itself, which is why it can monitor itself with that address and why it would not reach anything on my
+machine. To reach another container the target uses the service name, the same way Nginx reaches
+`app:8080`, and it works only if both containers share a network.
+
+**A bind mount for the configuration, a volume for the data.** The configuration file lives in the
+repository and is mounted read-only, like Nginx's `default.conf`. The collected data changes at runtime
+and must outlive the container, so it goes in a named volume. By default Prometheus keeps 15 days of
+data.
+
+**Publishing on `127.0.0.1`.** `"127.0.0.1:9090:9090"` publishes the port only on the machine's loopback
+interface, so I can open the interface from my browser but nobody on the network can. Without the
+`127.0.0.1:` prefix, Docker publishes on every interface. Prometheus has no authentication by default,
+which is one more reason not to expose it. The image also runs as the unprivileged `nobody` user (UID
+65534).
+
+**Validating a configuration before using it.** `promtool`, which ships in the Prometheus image, checks a
+file without starting the server:
+
+```
+docker run --rm --entrypoint promtool -v "$PWD/monitoring/prometheus.yml:/p.yml:ro" \
+  prom/prometheus:v3.17.0 check config /p.yml
+```
+
+**Prometheus reads its configuration at startup.** After editing `prometheus.yml`, the container needs a
+`docker compose restart prometheus`. As the file is mounted on its own, some editors replace it with a new
+file that the container does not see until it restarts.
+
+#### Troubleshooting
+
+**An indentation error in `prometheus.yml`.** I wrote `static_configs:` with three spaces instead of
+four, so it was not aligned with `job_name`. `promtool` reported
+`parsing YAML file: yaml: line 5: did not find expected '-' indicator`, and the container started and
+stopped straight away. In a YAML list item, the keys that follow `- job_name` must line up with
+`job_name`, not with the dash.
+
+### Grafana
+
+#### What I did
+
+1. Added a variable to `.env` and `.env.example` for the Grafana administrator password
+   (`GRAFANA_ADMIN_PASSWORD`, a random value in `.env` and a placeholder in `.env.example`). I first named
+   it `GF_PASSWORD`, then renamed it, because Grafana treats variables starting with `GF_` as
+   configuration, which made the name confusing.
+2. Wrote `monitoring/grafana/datasources.yml`:
+
+   ```yaml
+   apiVersion: 1
+
+   datasources:
+     - name: Prometheus
+       type: prometheus
+       access: proxy
+       url: http://prometheus:9090
+       isDefault: true
+   ```
+
+3. Added a `grafana` service that mounts that file read-only in
+   `/etc/grafana/provisioning/datasources/`, keeps its data in a `grafanadata` volume at
+   `/var/lib/grafana`, joins only `monitoring`, publishes `127.0.0.1:3000:3000` and waits for Prometheus.
+   Its environment sets the administrator password from `.env`, with the same `${...:?}` check as the
+   other secrets, and disables self-registration with `GF_USERS_ALLOW_SIGN_UP`.
+4. Opened `http://localhost:3000`, logged in as `admin`, found the Prometheus data source already there
+   and pressed **Save & test**, which answered `Successfully queried the Prometheus API`.
+
+#### What I learned
+
+**Grafana stores no metrics.** It is only the interface: it connects to a data source, asks it questions
+in a query language (PromQL) and draws the answers.
+
+**Provisioning keeps the configuration in Git.** Grafana reads the files in `/etc/grafana/provisioning/`
+when it starts and creates the data source from them, so nobody has to click through the interface, and
+whoever clones the repository gets a working Grafana. It is the same idea as the `db/init` scripts.
+
+**Who queries Prometheus.** With `access: proxy`, the Grafana container makes the queries, not my browser.
+That is why the URL is `http://prometheus:9090`, with the service name, and not `localhost`, which inside
+the Grafana container would be Grafana itself.
+
+**The example file matters for CI.** CI builds the `.env` from `.env.example`, and a variable that
+Compose requires with `:?` and the example file lacks would stop the stack from starting. Adding the
+variable to both files at the same time avoids that.
+
+**Checks.** An authenticated call with a wrong password returns `401`, the health endpoint
+(`/api/health`) reports the database as `ok`, and the container runs as the unprivileged user `472`.

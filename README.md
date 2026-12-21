@@ -32,7 +32,7 @@ flowchart LR
 ## Design principles
 
 - One container per tier, so each one can be updated, scaled and isolated independently.
-- Only the reverse proxy is exposed to the host. The application and the database are reachable only
+- Only the reverse proxy is exposed to the network. The application and the database are reachable only
   through internal Docker networks.
 - The Java application is compiled during the Docker image build (multi-stage), so Docker is the only
   prerequisite.
@@ -54,6 +54,8 @@ flowchart LR
 - [x] Hardening: hidden server versions, separate frontend and backend networks, health checks and
   startup order, restart policy, non-root Tomcat, least-privilege database user
 - [x] CI pipeline with automated smoke tests
+- [ ] Monitoring with Prometheus and Grafana
+- [ ] Firewall: host rules for published ports and rate limiting in Nginx
 
 ## Requirements
 
@@ -65,8 +67,8 @@ All three tiers are wired together. Nginx is the only entry point: it serves the
 `/` itself and forwards every other request to Tomcat, which reads and writes notes in PostgreSQL
 through a connection pool. The database schema is created automatically on first start.
 
-Credentials are not stored in the repository. Copy the example file and set your own passwords, one for
-the PostgreSQL superuser and one for the application's database user:
+Credentials are not stored in the repository. Copy the example file and set your own passwords: one for
+the PostgreSQL superuser, one for the application's database user and one for the Grafana administrator:
 
 ```
 cp .env.example .env
@@ -95,11 +97,27 @@ curl --data "text=My note" http://localhost:8080/notes
 | `/notes`  | POST   | Tomcat    | Adds a note from the `text` parameter (at most 100 characters) |
 | `/hello`  | GET    | Tomcat    | Shows the container name and the client address Tomcat sees    |
 
-Only port 8080 is published on the host. Tomcat and PostgreSQL are reachable only inside the Docker
-network.
+Port 8080 is the only way in for users. Prometheus (9090) and Grafana (3000) are published on
+`127.0.0.1` only, so they can be opened from the host machine but not from the network. Tomcat and
+PostgreSQL are reachable only inside the Docker network.
 
 `docker compose down` stops and removes the containers but keeps the database volume.
 `docker compose down -v` also deletes the volume, and with it all the data.
+
+## Monitoring
+
+Prometheus collects metrics and Grafana shows them. Both start with the rest of the stack and live on a
+separate `monitoring` network, so they never need access to the application or database networks.
+
+| Service    | Address                 | What it does                                                |
+|------------|-------------------------|-------------------------------------------------------------|
+| Prometheus | `http://localhost:9090` | Scrapes metrics every 15 seconds and stores them as time series |
+| Grafana    | `http://localhost:3000` | Draws the data; log in as `admin` with `GRAFANA_ADMIN_PASSWORD` |
+
+Both ports are published on `127.0.0.1` only, so they open from the host machine and not from the
+network. The Prometheus data source is provisioned from `monitoring/grafana/datasources.yml`, so Grafana
+works as soon as it starts. The configuration of each piece is explained in
+[docs/NOTES.md](docs/NOTES.md).
 
 ## Tests
 

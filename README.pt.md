@@ -32,7 +32,7 @@ flowchart LR
 ## Princípios de desenho
 
 - Um contentor por camada, para que cada uma possa ser atualizada, escalada e isolada de forma independente.
-- Só o reverse proxy está exposto ao host. A aplicação e a base de dados só são acessíveis através das
+- Só o reverse proxy está exposto à rede. A aplicação e a base de dados só são acessíveis através das
   redes internas do Docker.
 - A aplicação Java é compilada durante o build da imagem Docker (multi-stage), por isso o Docker é o
   único pré-requisito.
@@ -54,6 +54,8 @@ flowchart LR
 - [x] Hardening: versões dos servidores escondidas, redes frontend e backend separadas, healthchecks e
   ordem de arranque, política de restart, Tomcat sem root, utilizador da base de dados com privilégios mínimos
 - [x] Pipeline de CI com testes automáticos
+- [ ] Monitorização com Prometheus e Grafana
+- [ ] Firewall: regras no host para os portos publicados e limite de pedidos no Nginx
 
 ## Requisitos
 
@@ -66,8 +68,9 @@ inicial estática em `/` e reencaminha todos os outros pedidos para o Tomcat, qu
 PostgreSQL através de um pool de ligações. O schema da base de dados é criado automaticamente no
 primeiro arranque.
 
-As credenciais não estão guardadas no repositório. Copia o ficheiro de exemplo e define as tuas passwords,
-uma para o superutilizador do PostgreSQL e outra para o utilizador da aplicação na base de dados:
+As credenciais não estão guardadas no repositório. Copia o ficheiro de exemplo e define as tuas passwords:
+uma para o superutilizador do PostgreSQL, outra para o utilizador da aplicação na base de dados e outra
+para o administrador do Grafana:
 
 ```
 cp .env.example .env
@@ -96,10 +99,27 @@ curl --data "text=A minha nota" http://localhost:8080/notes
 | `/notes`  | POST   | Tomcat      | Acrescenta uma nota a partir do parâmetro `text` (máximo de 100 caracteres) |
 | `/hello`  | GET    | Tomcat      | Mostra o nome do contentor e o endereço do cliente visto pelo Tomcat |
 
-Só o porto 8080 está publicado no host. O Tomcat e o PostgreSQL só são acessíveis dentro da rede Docker.
+O porto 8080 é a única entrada para os utilizadores. O Prometheus (9090) e o Grafana (3000) estão
+publicados apenas em `127.0.0.1`, por isso abrem-se a partir da própria máquina e não a partir da rede. O
+Tomcat e o PostgreSQL só são acessíveis dentro da rede Docker.
 
 `docker compose down` para e remove os contentores, mas mantém o volume da base de dados.
 `docker compose down -v` apaga também o volume e, com ele, todos os dados.
+
+## Monitorização
+
+O Prometheus recolhe métricas e o Grafana mostra-as. Arrancam com o resto da stack e vivem numa rede
+`monitoring` à parte, por isso nunca precisam de acesso às redes da aplicação nem da base de dados.
+
+| Serviço    | Endereço                | O que faz                                                          |
+|------------|-------------------------|--------------------------------------------------------------------|
+| Prometheus | `http://localhost:9090` | Recolhe métricas de 15 em 15 segundos e guarda-as como séries temporais |
+| Grafana    | `http://localhost:3000` | Desenha os dados; entra-se como `admin` com a `GRAFANA_ADMIN_PASSWORD`  |
+
+Os dois portos estão publicados apenas em `127.0.0.1`, por isso abrem-se a partir da própria máquina e não
+a partir da rede. A fonte de dados do Prometheus é criada a partir de `monitoring/grafana/datasources.yml`,
+por isso o Grafana funciona logo ao arrancar. A configuração de cada peça está explicada em
+[docs/NOTES.pt.md](docs/NOTES.pt.md).
 
 ## Testes
 

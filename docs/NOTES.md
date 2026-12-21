@@ -1566,3 +1566,59 @@ the Nginx exporter, the check that matters is the target state in Prometheus and
 
 **A harmless warning.** At startup the exporter logs `Error loading config ... postgres_exporter.yml`. It
 looks for an optional configuration file that does not exist, and runs with its defaults.
+
+### A dashboard as a file
+
+With the data flowing into Prometheus, Grafana had a data source but nothing to look at. A dashboard built
+by clicking in the interface would live in Grafana's own volume and disappear with it, so I provisioned it
+from the repository, the same way as the data source.
+
+The AI assistant wrote the dashboard JSON, which is long and verbose and not what I set out to learn.
+I added the mounts to the Compose file.
+
+#### What I did
+
+1. Used a dashboard file, `monitoring/grafana/dashboards/stack-overview.json`, with nine panels: a status
+   row (Prometheus, Nginx and PostgreSQL as `UP` or `DOWN`, the database size and its connections), the
+   Nginx requests per second and connections, and the PostgreSQL open connections and transactions per
+   second.
+2. Added a provider file, `monitoring/grafana/dashboards.yml`, that tells Grafana to read dashboards from
+   `/etc/grafana/dashboards`.
+3. Mounted both in the `grafana` service, read-only:
+
+   ```yaml
+   - ./monitoring/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+   - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+   ```
+
+4. Recreated Grafana and opened the dashboard at `http://localhost:3000`.
+
+#### What I learned
+
+**Two files, two jobs.** The provider file tells Grafana where to look, and it goes in the
+`provisioning/dashboards/` folder, which Grafana reads at startup. The dashboards themselves are plain JSON
+files in the folder it points to. Adding another dashboard later only means adding another `.json` file.
+
+**A file goes to a file, and a folder goes to a folder.** My first version mounted the provider file at
+the path of the dashboards folder, and used a name with no `./` in front, which Compose reads as a
+volume and not as a folder in the repository. Compose accepted it, because the syntax is valid. Two mounts
+to the same destination keep only the last one, so one of my lines disappeared without a warning. The
+command that shows what Compose understood is `docker compose config`, not `--quiet`.
+
+**The dashboard comes from the repository, not from the interface.** The provider has
+`allowUiUpdates: false` and the dashboard is marked as not editable, so a change made by hand in the
+interface does not survive a restart. The version in Git is the one that counts, and whoever clones the
+repository gets the same dashboard. Grafana does not need to know the data source's identifier, because
+the panels use the default data source, which is the one provisioned from `datasources.yml`.
+
+**Testing a dashboard without a browser.** Before I mounted anything in my own Grafana, the assistant
+started a throwaway Grafana container with the same files, checked that it found the dashboard and sent
+every panel query through Grafana's API: all 13 returned data. The same check against my own stack shows
+`finished to provision dashboards` in the Grafana log.
+
+**Rates, not totals.** The Nginx and PostgreSQL counters only ever increase, so the graph of a total is a
+rising line that says little. `rate(metric[1m])` turns it into a per-second value averaged over the last
+minute, which is what the request and transaction panels use.
+
+**What the status panels mean.** `nginx_up` and `pg_up` say whether the exporter can reach its service,
+which is more useful than `up`, which only says whether Prometheus can reach the exporter.

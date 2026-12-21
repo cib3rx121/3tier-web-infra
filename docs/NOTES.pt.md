@@ -1605,3 +1605,59 @@ verificação que conta é o estado do alvo no Prometheus e uma consulta como `p
 
 **Um aviso inofensivo.** No arranque, o exporter regista `Error loading config ... postgres_exporter.yml`.
 Procura um ficheiro de configuração opcional que não existe, e corre com os valores por defeito.
+
+### Um dashboard como ficheiro
+
+Com os dados a chegar ao Prometheus, o Grafana tinha uma fonte de dados e nada para ver. Um dashboard feito
+a clicar na interface ficaria no volume do próprio Grafana e desapareceria com ele, por isso fiz o
+provisioning a partir do repositório, da mesma forma que a fonte de dados.
+
+O assistente de IA escreveu o JSON do dashboard, que é longo e verboso e não era o que me propus aprender.
+Fui eu que acrescentei os mounts ao ficheiro do Compose.
+
+#### O que fiz
+
+1. Usei um ficheiro de dashboard, `monitoring/grafana/dashboards/stack-overview.json`, com nove painéis: uma
+   linha de estado (Prometheus, Nginx e PostgreSQL como `UP` ou `DOWN`, o tamanho da base de dados e as
+   suas ligações), os pedidos por segundo e as ligações do Nginx, e as ligações abertas e as transações por
+   segundo do PostgreSQL.
+2. Acrescentei um ficheiro de provider, `monitoring/grafana/dashboards.yml`, que diz ao Grafana para ler os
+   dashboards de `/etc/grafana/dashboards`.
+3. Montei os dois no serviço `grafana`, só de leitura:
+
+   ```yaml
+   - ./monitoring/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+   - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+   ```
+
+4. Recriei o Grafana e abri o dashboard em `http://localhost:3000`.
+
+#### O que aprendi
+
+**Dois ficheiros, dois trabalhos.** O ficheiro de provider diz ao Grafana onde procurar, e fica na pasta
+`provisioning/dashboards/`, que o Grafana lê ao arrancar. Os dashboards em si são ficheiros JSON simples
+na pasta para onde ele aponta. Acrescentar outro dashboard mais tarde é só juntar outro `.json`.
+
+**Um ficheiro vai para um ficheiro, e uma pasta vai para uma pasta.** A minha primeira versão montou o
+ficheiro de provider no caminho da pasta dos dashboards, e usou um nome sem `./` à frente, que o Compose
+lê como um volume e não como uma pasta do repositório. O Compose aceitou-o, porque a sintaxe é válida.
+Dois mounts para o mesmo destino ficam só com o último, por isso uma das minhas linhas desapareceu sem
+aviso. O comando que mostra o que o Compose percebeu é o `docker compose config`, e não o `--quiet`.
+
+**O dashboard vem do repositório e não da interface.** O provider tem `allowUiUpdates: false` e o
+dashboard está marcado como não editável, por isso uma alteração feita à mão na interface não sobrevive a
+um reinício. A versão que está no Git é a que conta, e quem clonar o repositório fica com o mesmo
+dashboard. O Grafana não precisa de saber o identificador da fonte de dados, porque os painéis usam a
+fonte por defeito, que é a que foi criada a partir do `datasources.yml`.
+
+**Testar um dashboard sem browser.** Antes de montar o que quer que fosse no meu Grafana, o assistente
+arrancou um contentor Grafana descartável com os mesmos ficheiros, verificou que ele encontrava o
+dashboard e enviou todas as consultas dos painéis pela API do Grafana: as 13 devolveram dados. A mesma
+verificação na minha stack mostra `finished to provision dashboards` no log do Grafana.
+
+**Taxas e não totais.** Os contadores do Nginx e do PostgreSQL só aumentam, por isso o gráfico de um total é
+uma linha a subir que diz pouco. O `rate(metrica[1m])` transforma-o num valor por segundo, em média do
+último minuto, que é o que usam os painéis dos pedidos e das transações.
+
+**O que dizem os painéis de estado.** O `nginx_up` e o `pg_up` indicam se o exporter consegue chegar ao
+serviço dele, o que é mais útil do que o `up`, que só indica se o Prometheus chega ao exporter.

@@ -8,7 +8,9 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Password not set in .env}
       APP_DB_USER: ${APP_DB_USER:?App user not set in .env}
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:?App password not set in .env}
-
+      EXPORTER_DB_USER: ${EXPORTER_DB_USER:?Exporter user not set in .env}
+      EXPORTER_DB_PASSWORD: ${EXPORTER_DB_PASSWORD:?Exporter password not set in .env}
+    
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./db/init:/docker-entrypoint-initdb.d:ro
@@ -113,6 +115,28 @@ services:
     depends_on:
       - web
 
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.21.1
+    restart: unless-stopped
+
+    command:
+      - --datasource.uri=db:5432/${POSTGRES_DB}?sslmode=disable
+      - --datasource.user-file=/run/secrets/exporter_user
+      - --datasource.pass-file=/run/secrets/exporter_password
+
+    secrets:
+      - exporter_user
+      - exporter_password
+
+    networks:
+      - backend
+      - monitoring
+
+    depends_on:
+      db:
+        condition: service_healthy
+
+
 volumes:
   pgdata:
   prometheusdata:
@@ -125,3 +149,9 @@ networks:
     internal: true
 
   monitoring:
+
+secrets:
+  exporter_password:
+    environment: EXPORTER_DB_PASSWORD
+  exporter_user:
+    environment: EXPORTER_DB_USER

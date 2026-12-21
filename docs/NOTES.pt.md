@@ -1512,3 +1512,96 @@ pediria o `/` no porto 8081, que dá 404, e indicaria `nginx_up 0`. O alvo do Pr
 sem ele o Prometheus usa o 80 e não o 9113. O `docker compose config` e o `promtool` verificam a sintaxe e
 não se os endereços fazem sentido, por isso a única verificação real é a página **Target health** e uma
 consulta como `nginx_up`.
+
+### Métricas do PostgreSQL
+
+O segundo exporter segue o mesmo padrão do do Nginx, com um problema novo: tem de entrar na base de dados,
+por isso precisa de credenciais, e elas não podem acabar no repositório.
+
+```
+db (role com pg_monitor) <── postgres-exporter (:9187) <── prometheus
+      rede backend            backend + monitoring          monitoring
+```
+
+Fui eu que encontrei as opções de ligação do exporter no `--help` e escrevi o serviço do Compose. O
+assistente de IA testou primeiro a abordagem numa base de dados descartável, escreveu o script de
+inicialização `db/init/03-exporter-user.sh` (uma pequena variação do script da etapa 7) e apontou que o
+meu serviço não tinha o `command` nem a lista `secrets`.
+
+#### O que fiz
+
+1. Acrescentei a `EXPORTER_DB_USER` e a `EXPORTER_DB_PASSWORD` ao `.env` e ao `.env.example`, e passei-as ao
+   serviço `db`.
+2. Criei a role em `db/init/03-exporter-user.sh`:
+
+   ```sql
+   CREATE ROLE :"exporter_user" LOGIN PASSWORD :'exporter_password';
+   GRANT pg_monitor TO :"exporter_user";
+   ```
+
+3. Declarei dois secrets do Compose cujos valores vêm dessas variáveis:
+
+   ```yaml
+   secrets:
+     exporter_password:
+       environment: EXPORTER_DB_PASSWORD
+     exporter_user:
+       environment: EXPORTER_DB_USER
+   ```
+
+4. Acrescentei o serviço `postgres-exporter` nas redes `backend` e `monitoring`, sem `ports:`, que espera
+   que a base de dados esteja saudável e recebe os secrets:
+
+   ```yaml
+   command:
+     - --datasource.uri=db:5432/${POSTGRES_DB}?sslmode=disable
+     - --datasource.user-file=/run/secrets/exporter_user
+     - --datasource.pass-file=/run/secrets/exporter_password
+   ```
+
+5. Acrescentei um job `postgres` ao `monitoring/prometheus.yml`, com o alvo `postgres-exporter:9187`.
+6. Recriei a base de dados com `docker compose down -v`, para o novo script de inicialização correr, e
+   verifiquei os alvos e as métricas.
+
+#### O que aprendi
+
+**O `pg_monitor` mostra como a base de dados se comporta, e não o que ela guarda.** É uma role predefinida
+que só consegue ler as vistas de estatísticas (ligações, transações, tamanhos) e mais nada. Numa base de
+dados descartável, a role do exporter conseguiu ler o `pg_stat_database` mas recebeu
+`permission denied for table notes`. Com o `postgres` e o `appuser`, é a terceira role, cada uma com apenas
+o que precisa.
+
+**Este exporter lê as credenciais de ficheiros.** As opções são `--datasource.uri`,
+`--datasource.user-file` e `--datasource.pass-file`. Uma password passada como variável de ambiente com
+`-e` fica visível no `docker inspect`, e uma escrita no ficheiro do Compose iria para o Git.
+
+**Os secrets do Compose transformam uma variável num ficheiro.** Um secret declarado com
+`environment: NOME` vai buscar o valor a uma variável, que o Compose lê do `.env`, e cria o ficheiro
+`/run/secrets/<nome>` dentro dos contentores que o listam. Verifiquei num projeto de teste que funciona
+com valores do `.env`, e o ficheiro é legível por todos (`-r--r--r--`), por isso o exporter, que corre como
+`nobody`, consegue lê-lo. A password só existe no `.env` e nesse ficheiro, e não no ficheiro do Compose nem
+no ambiente do contentor. Declarar um secret no topo não chega: cada serviço tem de listar os secrets que
+recebe, senão os ficheiros não existem no contentor dele.
+
+**Aqui é preciso o `sslmode=disable`.** A imagem do PostgreSQL tem o TLS desligado e o exporter pede-o por
+defeito. Sem ele, o log do exporter diz `pq: SSL is not enabled on the server` e o `pg_up` fica a 0. Com o
+`?sslmode=disable`, as métricas aparecem. É aceitável porque a ligação fica dentro da rede interna
+`backend`.
+
+**Uma base de dados, três utilizadores.** Consultar o `pg_stat_activity` mostrou uma ligação de cada um: do
+`appuser` (o pool do Tomcat), da role do exporter e do `postgres` (o meu próprio `psql`). A métrica
+`pg_stat_database_numbackends` indica 3, e o isolamento da etapa 7 mantém-se: o Prometheus não resolve o
+`db`, e o porto 9187 não está publicado.
+
+**O porto do exporter.** A imagem declara o `9187/tcp` como porto exposto, por isso aparece no
+`docker image inspect`, e o log de arranque confirma-o (`Listening on address=[::]:9187`).
+
+#### Resolução de problemas
+
+**Um serviço incompleto.** A primeira versão do serviço tinha a imagem, as redes e o `depends_on`, mas não
+tinha o `command` nem a lista `secrets:`. O `docker compose config` aceitou-o, porque a sintaxe é válida,
+mas o exporter não saberia onde estava a base de dados nem como entrar. Tal como no exporter do Nginx, a
+verificação que conta é o estado do alvo no Prometheus e uma consulta como `pg_up`.
+
+**Um aviso inofensivo.** No arranque, o exporter regista `Error loading config ... postgres_exporter.yml`.
+Procura um ficheiro de configuração opcional que não existe, e corre com os valores por defeito.

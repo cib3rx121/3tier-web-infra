@@ -1433,3 +1433,82 @@ a variável aos dois ficheiros ao mesmo tempo evita isso.
 **Verificações.** Uma chamada autenticada com uma password errada devolve `401`, o endpoint de saúde
 (`/api/health`) indica a base de dados como `ok`, e o contentor corre com o utilizador sem privilégios
 `472`.
+
+### Métricas do Nginx
+
+O primeiro exporter a sério. O Nginx não publica métricas no formato do Prometheus, mas tem um módulo
+pequeno incluído, o `stub_status`, que mostra contadores básicos. Um exporter lê essa página e traduz-a.
+
+```
+web (stub_status em :8081) <── nginx-exporter (:9113) <── prometheus
+```
+
+Escrevi o segundo bloco `server`, o serviço do exporter e o novo job do Prometheus. O assistente de IA
+explicou o desenho, reviu os meus ficheiros e encontrou dois erros que nenhum dos comandos de validação
+aponta (ver Resolução de problemas).
+
+#### O que fiz
+
+1. Acrescentei um segundo bloco `server` ao `nginx/conf.d/default.conf`:
+
+   ```nginx
+   server {
+       listen 8081;
+
+       location = /stub_status {
+           stub_status;
+       }
+   }
+   ```
+
+2. Verifiquei a separação com dois pedidos: o `curl localhost:8080/stub_status` devolve um 404 do Tomcat,
+   enquanto a página responde, por dentro do contentor, no porto 8081.
+3. Acrescentei um serviço `nginx-exporter` (`nginx/nginx-prometheus-exporter:1.5.4`) que lê essa página,
+   liga-se às redes `frontend` e `monitoring`, não tem `ports:` e espera pelo `web`:
+
+   ```yaml
+   command: --nginx.scrape-uri=http://web:8081/stub_status
+   ```
+
+4. Acrescentei um job ao `monitoring/prometheus.yml`, com o alvo `nginx-exporter:9113`.
+5. Recriei a stack, reiniciei o Prometheus e verifiquei o **Target health** e as métricas.
+
+#### O que aprendi
+
+**Um bloco `server` à parte mantém a página privada.** O Nginx escolhe o `server` pelo porto em que o
+pedido chega. Um `location /stub_status` dentro do servidor público ficaria acessível no porto 8080 a
+qualquer pessoa, expondo os contadores do servidor. Num bloco próprio, no porto 8081, que não está no
+`ports:` do Compose, só é acessível a partir de dentro da rede Docker. O exporter é um cliente do Nginx: o
+serviço `web` não mudou de imagem nem de configuração para além desse bloco.
+
+**O exporter fica entre duas redes.** Liga-se à `frontend` para ler o Nginx e à `monitoring` para ser lido
+pelo Prometheus. O Prometheus só está na `monitoring`, por isso não chega ao Nginx nem à base de dados: do
+contentor dele, o `web` e o `db` nem sequer se resolvem (`bad address`). O exporter não tem `ports:`, por
+isso também não é acessível a partir do host, e corre com o utilizador sem privilégios 1001.
+
+**De onde vem o porto do exporter.** A imagem não declara nenhum porto exposto. O valor por defeito,
+`--web.listen-address=:9113`, aparece na própria ajuda do programa e no log de arranque
+(`Listening on address=[::]:9113`). A fonte fiável é a ajuda ou o log da versão exata em uso, e não a
+memória.
+
+**O que o `stub_status` indica.** As ligações ativas, os totais de ligações e pedidos aceites e tratados, e
+quantas ligações estão a ler, a escrever ou à espera. O exporter publica-os como
+`nginx_connections_active`, `nginx_http_requests_total` e outros, mais o `nginx_up`, que vale 1 quando o
+exporter consegue ler a página. Depois de alguns pedidos, o `nginx_http_requests_total` subiu a par deles.
+
+**Os nomes dos jobs descrevem o que se mede.** O nome do job é acrescentado a todas as métricas e aparece
+nas consultas e nos dashboards, por isso deve dizer o que se mede (`nginx`) e não o tipo de programa
+(`exporter`), até porque vem aí um segundo exporter.
+
+#### Resolução de problemas
+
+**`Connection refused` em `localhost:8081`.** O `wget` dentro do contentor falhou, apesar de o Nginx estar à
+escuta. O `localhost` resolve primeiro para `::1` (IPv6), e o `listen 8081;` só escuta em IPv4. Com
+`127.0.0.1` funcionou. Não afeta o exporter, que se liga a `web:8081`, um nome que resolve para o endereço
+IPv4 do contentor. Um serviço que só escuta em IPv4 recusa as ligações feitas a `::1`.
+
+**Dois erros que passaram na validação.** O `--nginx.scrape-uri` do exporter não tinha o caminho, por isso
+pediria o `/` no porto 8081, que dá 404, e indicaria `nginx_up 0`. O alvo do Prometheus não tinha porto, e
+sem ele o Prometheus usa o 80 e não o 9113. O `docker compose config` e o `promtool` verificam a sintaxe e
+não se os endereços fazem sentido, por isso a única verificação real é a página **Target health** e uma
+consulta como `nginx_up`.

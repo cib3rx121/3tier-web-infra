@@ -1395,3 +1395,82 @@ variable to both files at the same time avoids that.
 
 **Checks.** An authenticated call with a wrong password returns `401`, the health endpoint
 (`/api/health`) reports the database as `ok`, and the container runs as the unprivileged user `472`.
+
+### Nginx metrics
+
+The first real exporter. Nginx does not publish metrics in Prometheus format, but it has a small built-in
+module, `stub_status`, that shows basic counters. An exporter reads that page and translates it.
+
+```
+web (stub_status on :8081) <── nginx-exporter (:9113) <── prometheus
+```
+
+I wrote the second `server` block, the exporter service and the new Prometheus job. The AI assistant
+explained the design, then reviewed my files and found two mistakes that none of the validation commands
+reports (see Troubleshooting).
+
+#### What I did
+
+1. Added a second `server` block to `nginx/conf.d/default.conf`:
+
+   ```nginx
+   server {
+       listen 8081;
+
+       location = /stub_status {
+           stub_status;
+       }
+   }
+   ```
+
+2. Checked the separation with two requests: `curl localhost:8080/stub_status` returns a 404 from Tomcat,
+   while the page answers from inside the container on port 8081.
+3. Added an `nginx-exporter` service (`nginx/nginx-prometheus-exporter:1.5.4`) that reads that page, joins
+   the `frontend` and `monitoring` networks, has no `ports:` and waits for `web`:
+
+   ```yaml
+   command: --nginx.scrape-uri=http://web:8081/stub_status
+   ```
+
+4. Added a job to `monitoring/prometheus.yml`, with the target `nginx-exporter:9113`.
+5. Recreated the stack, restarted Prometheus and checked **Target health** and the metrics.
+
+#### What I learned
+
+**A separate `server` block keeps the page private.** Nginx picks the `server` by the port a request
+arrives on. A `location /stub_status` inside the public server would have been reachable on port 8080 by
+anyone, exposing the server's counters. In its own block on port 8081, which is not in the Compose
+`ports:`, it is only reachable from inside the Docker network. The exporter is a client of Nginx: the
+`web` service itself did not change image or configuration beyond that block.
+
+**The exporter sits between two networks.** It joins `frontend` to read Nginx and `monitoring` to be read
+by Prometheus. Prometheus is on `monitoring` only, so it cannot reach Nginx or the database itself: from
+its container, `web` and `db` do not even resolve (`bad address`). The exporter has no `ports:`, so it is
+not reachable from the host either, and it runs as the unprivileged user 1001.
+
+**Where the exporter's port comes from.** The image declares no exposed ports. The default,
+`--web.listen-address=:9113`, appears in the program's own `--help` and in its startup log
+(`Listening on address=[::]:9113`). The reliable source is the help output or the log of the exact version
+in use, not memory.
+
+**What `stub_status` reports.** Active connections, the totals of accepted and handled connections and
+requests, and how many connections are reading, writing or waiting. The exporter publishes them as
+`nginx_connections_active`, `nginx_http_requests_total` and so on, plus `nginx_up`, which is 1 when the
+exporter can read the page. After some requests, `nginx_http_requests_total` went up in step with them.
+
+**Job names describe what is measured.** The job name is added to every metric and appears in queries and
+dashboards, so it should say what it measures (`nginx`) rather than what kind of program it is
+(`exporter`), especially since a second exporter comes next.
+
+#### Troubleshooting
+
+**`Connection refused` on `localhost:8081`.** The `wget` inside the container failed even though Nginx was
+listening. `localhost` resolves to `::1` (IPv6) first, and `listen 8081;` only listens on IPv4. With
+`127.0.0.1` it worked. It does not affect the exporter, which connects to `web:8081`, a name that resolves
+to the container's IPv4 address. A service that listens only on IPv4 refuses connections made to `::1`.
+
+**Two mistakes that validated fine.** The exporter's `--nginx.scrape-uri` had no path, so it would have
+requested `/` on port 8081, which is a 404, and reported `nginx_up 0`. The Prometheus target had no port,
+and without one Prometheus uses 80 rather than 9113. `docker compose config` and `promtool` check the
+syntax, not whether the addresses make sense, so the only real check is the **Target health** page and a
+query such as `nginx_up`.

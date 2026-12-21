@@ -68,7 +68,7 @@ flowchart LR
   ordem de arranque, política de restart, Tomcat sem root, utilizador da base de dados com privilégios mínimos
 - [x] Pipeline de CI com testes automáticos
 - [x] Monitorização com Prometheus e Grafana
-- [ ] Firewall: regras no host para os portos publicados e limite de pedidos no Nginx
+- [x] Proteção no Nginx: limite de pedidos, limite de tamanho e cabeçalhos de segurança
 
 ## Requisitos
 
@@ -144,7 +144,8 @@ O `tests/smoke.sh` verifica a stack em execução: que os endpoints funcionam, q
 vigor (versões dos servidores escondidas, isolamento das redes, Tomcat sem root e um utilizador da base de
 dados que não consegue apagar dados) e que a monitorização funciona (todos os alvos do Prometheus ativos, o
 dashboard carregado, o Prometheus sem acesso direto ao Nginx nem à base de dados, e os portos da
-monitorização fechados à rede). Com a stack a correr:
+monitorização fechados à rede), e que o Nginx protege a aplicação (cabeçalhos de segurança, o
+limite 413 de tamanho dos pedidos e o limite 429 de pedidos por segundo). Com a stack a correr:
 
 ```
 ./tests/smoke.sh
@@ -154,6 +155,12 @@ O GitHub Actions corre o mesmo script a cada push e pull request para o `main`
 ([.github/workflows/ci.yml](.github/workflows/ci.yml)): constrói a stack completa numa máquina Ubuntu
 limpa, espera que os healthchecks passem, corre os testes e mostra os logs dos contentores se alguma
 coisa falhar.
+
+## Correr num servidor
+
+O [docs/DEPLOYMENT.pt.md](docs/DEPLOYMENT.pt.md) lista o que convém verificar antes de usar isto fora de uma
+máquina de desenvolvimento, como a firewall do host, o TLS e os segredos. É orientação, e nada disto está
+testado aqui.
 
 ## Trabalho com IA
 

@@ -68,7 +68,7 @@ flowchart LR
   startup order, restart policy, non-root Tomcat, least-privilege database user
 - [x] CI pipeline with automated smoke tests
 - [x] Monitoring with Prometheus and Grafana
-- [ ] Firewall: host rules for published ports and rate limiting in Nginx
+- [x] Edge protection in Nginx: rate limiting, request size limit and security headers
 
 ## Requirements
 
@@ -141,7 +141,8 @@ unchanged. The configuration of each piece is explained in [docs/NOTES.md](docs/
 `tests/smoke.sh` checks the running stack: that the endpoints work, that the hardening is still in place
 (hidden server versions, network isolation, Tomcat not running as root, and a database user that cannot
 delete data), and that monitoring works (all Prometheus targets up, the dashboard loaded, Prometheus unable
-to reach Nginx or the database directly, and the monitoring ports closed to the network). With the stack running:
+to reach Nginx or the database directly, and the monitoring ports closed to the network), and that Nginx protects the application (security
+headers, the 413 limit on request size and the 429 rate limit). With the stack running:
 
 ```
 ./tests/smoke.sh
@@ -151,6 +152,11 @@ GitHub Actions runs the same script on every push and pull request to `main`
 ([.github/workflows/ci.yml](.github/workflows/ci.yml)): it builds the whole stack on a clean Ubuntu
 machine, waits for the health checks to pass, runs the tests and prints the container logs if anything
 fails.
+
+## Running it on a server
+
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) lists what to check before using this outside a development machine,
+such as the host firewall, TLS and secrets. It is guidance, and none of it is tested here.
 
 ## Working with AI
 

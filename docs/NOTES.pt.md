@@ -1699,3 +1699,95 @@ log do CI.
 
 **Custo.** Com mais quatro imagens a descarregar, a execução do CI demorou 1 minuto e 12 segundos, muito
 abaixo do limite de 15 minutos do job.
+
+## Etapa 10: Proteger a aplicação à entrada
+
+O Nginx é a única entrada, por isso é o sítio certo para travar os abusos mais comuns antes de chegarem ao
+Tomcat. Esta etapa acrescenta ao `nginx/conf.d/default.conf` um limite de pedidos por segundo, um limite do
+tamanho dos pedidos e cabeçalhos de segurança.
+
+Decidi logo no início que esta etapa não alteraria a firewall da máquina onde estou a trabalhar (ver
+abaixo). O assistente de IA escreveu a configuração a meu pedido e testou-a num Nginx descartável, com um
+backend falso, antes de eu a aplicar, e fui eu que reiniciei o verdadeiro e o testei.
+
+#### O que fiz
+
+1. Acrescentei um limite de pedidos: uma zona partilhada no topo do ficheiro, aplicada ao `location` que
+   faz proxy:
+
+   ```nginx
+   limit_req_zone $binary_remote_addr zone=per_ip:10m rate=10r/s;
+   ...
+   limit_req zone=per_ip burst=20 nodelay;
+   limit_req_status 429;
+   ```
+
+2. Acrescentei um limite ao corpo dos pedidos: `client_max_body_size 8k;`. As notas têm no máximo 100
+   caracteres.
+3. Acrescentei três cabeçalhos de segurança no bloco `server`:
+
+   ```nginx
+   add_header X-Content-Type-Options "nosniff" always;
+   add_header X-Frame-Options "DENY" always;
+   add_header Referrer-Policy "no-referrer" always;
+   ```
+
+4. Reiniciei o Nginx, verifiquei os cabeçalhos e enviei 60 pedidos seguidos para ver o limite a funcionar.
+5. Acrescentei três testes ao `tests/smoke.sh`, num grupo "Edge protection".
+
+#### O que aprendi
+
+**Como funciona o limite.** O `limit_req_zone` cria uma tabela em memória com um contador por endereço de
+cliente (`$binary_remote_addr`), com 10 MB, que permite 10 pedidos por segundo. É uma diretiva do contexto
+`http`, e é por isso que fica no topo do `default.conf`, fora do bloco `server`: o Nginx inclui o ficheiro
+dentro do `http`. O `limit_req` aplica a zona a um `location`. A ideia é um balde que se enche a 10 pedidos
+por segundo: o `burst=20` deixa o cliente usar até 20 pedidos extra de uma vez, para um browser que abre
+várias coisas ao mesmo tempo não ser castigado, e o `nodelay` serve-os logo, sem os pôr em fila.
+
+**429 e não 503.** Por defeito, o Nginx rejeita os pedidos a mais com 503, que parece uma falha do servidor.
+O `limit_req_status 429` devolve "Too Many Requests", que diz o que aconteceu. O teste de 60 pedidos deu 23
+respostas `200` e depois quase só `429`, com um `200` de vez em quando, conforme o balde se ia enchendo.
+
+**O que fica limitado.** O limite está no `location` que faz proxy para o Tomcat. A página inicial estática
+é um ficheiro e custa pouco a servir, e está num `location` à parte, por isso 40 pedidos seguidos deram
+todos 200.
+
+**Aqui, todos partilham o mesmo endereço.** O Nginx vê a gateway da rede Docker, `172.18.0.1`, como cliente
+(etapa 6), por isso nesta máquina todos os clientes partilham um único contador. Num servidor real é
+preciso verificar que endereço o Nginx realmente vê, porque o limite é por endereço.
+
+**413 para corpos grandes.** O `client_max_body_size` faz o Nginx rejeitar um corpo maior antes de chegar à
+aplicação. Um pedido de 20 KB recebeu `413 Request Entity Too Large`, e um pequeno passou.
+
+**O que fazem os três cabeçalhos.** O `nosniff` impede o browser de adivinhar o tipo de um ficheiro, o
+`X-Frame-Options: DENY` impede que a página seja mostrada dentro de uma frame de outro sítio
+(*clickjacking*), e o `Referrer-Policy: no-referrer` impede o browser de dizer a outros sítios de que página
+veio o visitante. O `always` junta-os também às respostas de erro: a resposta `413` também os levou.
+
+**A herança do `add_header`.** Um `location` herda os `add_header` do `server` só se não tiver nenhum
+próprio. Se um `location` acrescentasse um cabeçalho, perdia estes três. Nenhum dos meus o faz, por isso
+todas as respostas, estáticas e vindas do proxy, os têm.
+
+**Fica de fora de propósito: o Content-Security-Policy.** É o mais forte destes cabeçalhos, mas a minha
+página inicial tem o CSS e o JavaScript escritos dentro do HTML, e uma política que os permitisse
+precisaria do `'unsafe-inline'`, que lhe tira quase todo o valor. Usá-lo a sério obrigaria a mover esse
+código para ficheiros à parte, e só o `/` é servido pelo Nginx a partir do disco, por isso isso também
+mudaria o encaminhamento.
+
+**O que não se vê no Grafana.** Disse que o dashboard podia mostrar as respostas 429, e estava errado. O
+`stub_status` só conta ligações e pedidos no total, sem o código da resposta. Vê-las exigiria analisar o log
+de acesso do Nginx, o que fica fora deste projeto. Aparecem no `docker compose logs web` e no resultado do
+`curl`.
+
+**Testes que mudam o que vem a seguir.** O teste da rajada esvazia o balde do limite, por isso corre em
+último e espera três segundos, o suficiente para o balde voltar a encher, antes de terminar. Correr o
+script duas vezes seguidas passou nas duas.
+
+#### A firewall do host: uma decisão
+
+Considerei acrescentar regras de firewall à máquina onde estou a trabalhar, usando a cadeia `DOCKER-USER`, e
+decidi que não. As razões foram que as regras alterariam o kernel da minha própria distribuição WSL2, que um
+erro podia cortar a rede do Docker, e que no WSL2 em modo `nat` é o Windows, e não as regras Linux, que
+decide o que a rede local consegue alcançar. Pertencem à máquina onde o projeto vai mesmo correr, por isso o
+que está no repositório é só orientação, em [DEPLOYMENT.pt.md](DEPLOYMENT.pt.md), marcada expressamente
+como não testada aqui.

@@ -1659,3 +1659,91 @@ log.
 
 **Cost.** With four more images to download, the CI run took 1 minute and 12 seconds, well below the 15-minute
 limit of the job.
+
+## Step 10: Protecting the application at the edge
+
+Nginx is the only way in, so it is the right place to stop the most common abuse before it reaches Tomcat.
+This step adds a request rate limit, a request size limit and security headers to
+`nginx/conf.d/default.conf`.
+
+I decided early that this step would not change the firewall of the machine I am working on (see below).
+The AI assistant wrote the configuration at my request and tested it on a throwaway Nginx with a fake
+backend before I applied it, and I restarted the real one and tested it.
+
+#### What I did
+
+1. Added a rate limit: a shared zone at the top of the file, applied to the proxied `location`:
+
+   ```nginx
+   limit_req_zone $binary_remote_addr zone=per_ip:10m rate=10r/s;
+   ...
+   limit_req zone=per_ip burst=20 nodelay;
+   limit_req_status 429;
+   ```
+
+2. Added a limit on the request body: `client_max_body_size 8k;`. The notes have at most 100 characters.
+3. Added three security headers in the `server` block:
+
+   ```nginx
+   add_header X-Content-Type-Options "nosniff" always;
+   add_header X-Frame-Options "DENY" always;
+   add_header Referrer-Policy "no-referrer" always;
+   ```
+
+4. Restarted Nginx and checked the headers, then sent 60 requests in a row to see the limit work.
+5. Added three tests to `tests/smoke.sh`, in an "Edge protection" group.
+
+#### What I learned
+
+**How the rate limit works.** `limit_req_zone` creates a table in memory with one counter per client
+address (`$binary_remote_addr`), 10 MB in size, that allows 10 requests per second. It is a directive of the
+`http` context, which is why it sits at the top of `default.conf`, outside the `server` block: Nginx includes
+the file inside `http`. `limit_req` applies the zone to a `location`. The idea is a bucket that fills at
+10 requests per second: `burst=20` lets a client use up to 20 extra requests at once, so a browser that opens
+several things together is not punished, and `nodelay` serves them immediately and does not queue them.
+
+**429, not 503.** By default Nginx rejects excess requests with 503, which looks like a server failure.
+`limit_req_status 429` returns "Too Many Requests", which says what happened. The 60-request test gave 23
+`200` responses and then almost only `429`, with an occasional `200` as the bucket refilled.
+
+**What is limited.** The limit sits in the `location` that proxies to Tomcat. The static landing page is a
+file and cheap to serve, and it is in a separate `location`, so 40 requests in a row all returned 200.
+
+**Everything shares one address here.** Nginx sees the Docker network's gateway, `172.18.0.1`, as the client
+(step 6), so on this machine all clients share a single counter. A real server needs to be checked for the
+address Nginx actually sees, because the limit is per address.
+
+**413 for large bodies.** `client_max_body_size` makes Nginx reject a larger body before it reaches the
+application. A 20 KB request got `413 Request Entity Too Large`, and a small one went through.
+
+**What the three headers do.** `nosniff` stops the browser from guessing a file's type, `X-Frame-Options:
+DENY` prevents the page from being shown inside someone else's frame (clickjacking), and
+`Referrer-Policy: no-referrer` stops the browser from telling other sites which page the visitor came from.
+`always` adds them to error responses too: the `413` response carried them as well.
+
+**`add_header` inheritance.** A `location` inherits the `add_header` lines of its `server` only if it has
+none of its own. If one `location` added a header, it would lose these three. None of mine does, so all
+responses, static and proxied, have them.
+
+**Left out on purpose: Content-Security-Policy.** It is the strongest of these headers, but my landing page
+has its CSS and JavaScript written inside the HTML, and a policy that allowed them would need
+`'unsafe-inline'`, which removes most of its value. Using it properly would mean moving them to separate
+files, and only `/` is served by Nginx from disk, so that would also change the routing.
+
+**What cannot be seen in Grafana.** I had said the dashboard could show the 429 responses, and that was
+wrong. `stub_status` only counts connections and requests in total, without the response code. Seeing them
+would need the Nginx access log to be analysed, which is outside this project. They show in
+`docker compose logs web` and in the output of `curl`.
+
+**Tests that change what comes next.** The burst test empties the rate-limit bucket, so it runs last and
+waits three seconds, enough for the bucket to refill, before it returns. Running the script twice in a row
+passed both times.
+
+#### The host firewall: a decision
+
+I considered adding firewall rules to the machine I am working on, using the `DOCKER-USER` chain, and
+decided against it. The reasons were that the rules would change the kernel of my own WSL2 distribution, that
+a mistake could cut off Docker's networking, and that under WSL2 in `nat` mode it is Windows, and not the
+Linux rules, that decides what the local network can reach. They belong on the machine where the project
+will actually run, so what is in the repository is only guidance, in [DEPLOYMENT.md](DEPLOYMENT.md),
+explicitly marked as not tested here.

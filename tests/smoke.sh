@@ -1,6 +1,6 @@
 #!/bin/sh
 # Smoke tests for the running stack: the endpoints work, the hardening from step 7 is still in place,
-# and the monitoring stack from step 9 is collecting data.
+# the monitoring stack from step 9 is collecting data, and Nginx protects the application (step 10).
 # Run from the repository root once the stack is up:
 #   docker compose up -d --wait
 #   ./tests/smoke.sh
@@ -165,6 +165,37 @@ exporter_user_cannot_read_notes() {
     sql_as_exporter_user "SELECT * FROM notes" 2>&1 | grep -q "permission denied"
 }
 
+# --- Edge protection tests --------------------------------------------------------------------
+
+# Checks the static page and a response proxied from Tomcat, because the headers are set in Nginx.
+security_headers_are_set() {
+    for url in "$BASE_URL/" "$BASE_URL/health"; do
+        headers=$(curl -sI "$url" | tr -d '\r')
+        echo "$headers" | grep -qi '^x-content-type-options: nosniff' || return 1
+        echo "$headers" | grep -qi '^x-frame-options: deny' || return 1
+        echo "$headers" | grep -qi '^referrer-policy: no-referrer' || return 1
+    done
+}
+
+oversized_body_is_rejected() {
+    code=$(head -c 20000 /dev/zero | tr '\0' a | curl -s -o /dev/null -w '%{http_code}' --data-binary @- "$BASE_URL/notes")
+    [ "$code" = "413" ]
+}
+
+# Sends a burst well above the allowed rate and expects at least one 429. The bucket takes about two
+# seconds to refill, so the test waits before returning and does not affect whatever runs next.
+rate_limit_rejects_a_burst() {
+    seen=0
+    for _ in $(seq 1 60); do
+        code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/health")
+        if [ "$code" = "429" ]; then
+            seen=1
+        fi
+    done
+    sleep 3
+    [ "$seen" = "1" ]
+}
+
 echo "Functional"
 check "landing page is served by Nginx" landing_page_is_served
 check "/health returns OK" health_is_ok
@@ -190,6 +221,12 @@ check "Prometheus cannot reach Nginx directly" prometheus_cannot_reach_nginx
 check "Prometheus cannot reach the database directly" prometheus_cannot_reach_database
 check "exporter database user can read statistics" exporter_user_can_read_statistics
 check "exporter database user cannot read notes" exporter_user_cannot_read_notes
+
+# This group goes last: the burst test empties the rate limit bucket.
+echo "Edge protection"
+check "security headers are set" security_headers_are_set
+check "a request body over the limit is rejected with 413" oversized_body_is_rejected
+check "the rate limit rejects a burst with 429" rate_limit_rejects_a_burst
 
 if [ "$failures" -gt 0 ]; then
     echo "$failures test(s) failed"
